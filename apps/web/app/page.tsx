@@ -14,7 +14,7 @@ interface Agent {
   status: string; tier: string; policy: { spending_limit_micro: number | null; whitelist_only: number } | null;
 }
 interface Alert { id: number; agent_id: string; kind: string; message: string; read: number; created_at: number }
-interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number }
+interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number; strict_audit?: number; trace_id?: string }
 interface Log { seq: number; agent_id: string; kind: string; hash: string; created_at: number; summary?: string; detail?: any }
 
 export default function Dashboard() {
@@ -36,6 +36,9 @@ export default function Dashboard() {
   const [policyAgent, setPolicyAgent] = useState("");
   const [policyLimit, setPolicyLimit] = useState("");
   const [policyWl, setPolicyWl] = useState(false);
+  const [evReport, setEvReport] = useState<{ id: string; data: any } | null>(null);
+  const [traceQ, setTraceQ] = useState("");
+  const [traceResults, setTraceResults] = useState<any[] | null>(null);
 
   const t = (k: string) => tk(lang, k);
 
@@ -91,6 +94,26 @@ export default function Dashboard() {
     const r = await fetch(API + path, { method: "POST", headers: headers(), body: JSON.stringify(body) });
     setMsg(done ? `${done}: ${r.status}` : `status ${r.status}`);
     refresh();
+  };
+
+  const loadTrace = async (id: string) => {
+    try { setEvReport({ id, data: await get(`/v1/parent/traces/${id}`) }); }
+    catch { setMsg("trace not found"); }
+  };
+
+  const searchTraces = async () => {
+    if (!traceQ.trim()) { setTraceResults(null); return; }
+    setTraceResults(await get(`/v1/parent/traces?q=${encodeURIComponent(traceQ)}`));
+  };
+
+  const downloadJson = (id: string) => {
+    if (!evReport) return;
+    const blob = new Blob([JSON.stringify(evReport.data, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `veritas50-evidence-${id}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
   };
 
   const saveToken = () => { localStorage.setItem("veritas_token", token); refresh(); };
@@ -201,6 +224,40 @@ export default function Dashboard() {
       </table>
 
       <h2>{t("certsTitle")}</h2>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <input value={traceQ} onChange={e => setTraceQ(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && searchTraces()}
+          placeholder={t("traceSearchPh")} style={{ width: 340 }} />
+        <button className="secondary" onClick={searchTraces}>{t("traceGo")}</button>
+      </div>
+      {traceResults && (
+        <table>
+          <thead><tr><th>{t("thCertId")}</th><th>trace_id</th><th>{t("thAgent")}</th><th>{t("thCertStatus")}</th><th>{t("thAmount")}</th><th>{t("thTimeUtc")}</th><th></th></tr></thead>
+          <tbody>
+            {traceResults.map((c: any) => (
+              <tr key={c.certificate_id}>
+                <td className="mono">{c.certificate_id}</td>
+                <td className="mono">{c.trace_id}</td>
+                <td className="mono">{c.agent_id}</td>
+                <td>{tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}</td>
+                <td>{c.amount_micro_usdc}</td>
+                <td className="mono">{c.created_at_utc}</td>
+                <td><button className="secondary" onClick={() => loadTrace(c.certificate_id)}>{t("evBtn")}</button></td>
+              </tr>
+            ))}
+            {traceResults.length === 0 && <tr><td colSpan={7} className="muted">{t("evNoResult")}</td></tr>}
+          </tbody>
+        </table>
+      )}
+      {evReport && (
+        <div className="card">
+          <b>{t("traceTitle")} — <span className="mono">{evReport.id}</span></b>{" "}
+          <button className="secondary" onClick={() => downloadJson(evReport.id)}>{t("downloadJson")}</button>
+          <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, marginTop: 8, maxHeight: 340, overflow: "auto" }}>
+{JSON.stringify(evReport.data, null, 2)}
+          </div>
+        </div>
+      )}
       <table>
         <thead><tr><th>{t("thId")}</th><th>{t("thAgent")}</th><th>{t("thAmount")}</th><th>{t("thJobType")}</th><th>{t("thSla")}</th><th>{t("thCertStatus")}</th><th>{t("thActions")}</th></tr></thead>
         <tbody>
@@ -209,12 +266,13 @@ export default function Dashboard() {
               <td className="mono">{c.id}</td><td className="mono">{c.agent_id}</td>
               <td>{c.amount_micro_usdc}</td><td>{tk(lang, JOB_KEY[c.job_type] ?? c.job_type)}</td>
               <td className="mono">{c.sla_deadline ? new Date(c.sla_deadline * 1000).toLocaleTimeString() : "-"}</td>
-              <td>{tk(lang, CS_KEY[c.status] ?? c.status)}</td>
+              <td>{tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}</td>
               <td>
                 {c.status === "frozen" && <>
                   <button onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: true }, t("approve"))}>{t("approve")}</button>
                   <button className="danger" onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: false }, t("reject"))}>{t("reject")}</button>
                 </>}
+                <button className="secondary" onClick={() => loadTrace(c.id)}>{t("evBtn")}</button>
               </td>
             </tr>
           ))}

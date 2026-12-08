@@ -98,19 +98,53 @@ test("payment request issues certificate with SLA deadline", async () => {
   assert.equal(r.json.sla_deadline, t + 1020);
 });
 
-test("rate limit: 2nd request within 10s is frozen + alert recorded", async () => {
-  const parent = await register("parent-p");
-  const child = await register("child-1", parent.agent_id);
-  const b1 = { amount_micro_usdc: 100, job_type: "light", payee: "x" };
-  const r1 = await api("POST", "/v1/payments/request", { agentId: child.agent_id, secret: child.hmac_secret, body: b1 });
-  assert.equal(r1.status, 201);
-  const r2 = await api("POST", "/v1/payments/request", { agentId: child.agent_id, secret: child.hmac_secret, body: b1 });
-  assert.equal(r2.status, 202);
-  assert.equal(r2.json.status, "frozen");
+test("pair rate guard: same-recipient 5+/10s → strict audit, 15th → frozen + alert", async () => {
+  const parent = await register("parent-p2");
+  const child = await register("child-pair", parent.agent_id);
+  const b1 = { amount_micro_usdc: 100, job_type: "light", payee: "vendor-x" };
+  // different recipients do NOT count toward the pair limit
+  for (let i = 0; i < 6; i++) {
+    const r = await api("POST", "/v1/payments/request", {
+      agentId: child.agent_id, secret: child.hmac_secret,
+      body: { amount_micro_usdc: 100, job_type: "light", payee: `vendor-other-${i}` },
+    });
+    assert.equal(r.status, 201);
+  }
+
+  // same recipient: requests 1-4 pass normally
+  const seq: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const r = await api("POST", "/v1/payments/request", { agentId: child.agent_id, secret: child.hmac_secret, body: b1 });
+    assert.equal(r.status, 201);
+    assert.equal(r.json.strict_audit, false);
+    seq.push(i);
+  }
+  void seq;
+  // 5th request to same recipient → issued but strict_audit flag + audit log
+  const r5 = await api("POST", "/v1/payments/request", { agentId: child.agent_id, secret: child.hmac_secret, body: b1 });
+  assert.equal(r5.status, 201);
+  assert.equal(r5.json.strict_audit, true);
+  const strictLog = await api("GET", `/v1/parent/audit/logs?agent_id=${child.agent_id}`, { parent: true });
+  assert.ok(strictLog.json.some((l: any) => l.kind === "strict_audit"), "expected strict_audit log entry");
+
+  // continue to the 15th same-recipient request inside the window → frozen
+  let frozenId = "";
+  for (let i = 6; i <= 15; i++) {
+    const r = await api("POST", "/v1/payments/request", { agentId: child.agent_id, secret: child.hmac_secret, body: b1 });
+    if (i === 15) {
+      assert.equal(r.status, 202);
+      assert.equal(r.json.status, "frozen");
+      frozenId = r.json.certificate_id;
+    } else {
+      assert.equal(r.status, 201);
+      assert.equal(r.json.strict_audit, true);
+    }
+  }
+  assert.ok(frozenId);
   const alerts = await api("GET", `/v1/parent/alerts?parent_id=${parent.agent_id}`, { parent: true });
   assert.ok(alerts.json.some((a: any) => a.kind === "rate_limit"));
   // parent can release the frozen cert
-  const rel = await api("POST", `/v1/parent/certificates/${r2.json.certificate_id}/release`, { parent: true, body: { approve: true } });
+  const rel = await api("POST", `/v1/parent/certificates/${frozenId}/release`, { parent: true, body: { approve: true } });
   assert.equal(rel.json.status, "issued");
 });
 
@@ -317,4 +351,100 @@ test("standalone API usage fee: monthly free tier, then 0.001 USDC/call; payment
   } finally {
     srv2.close();
   }
+});
+
+test("post-settlement fraud: blacklist cascades to related wallets, blocks payees, locks agent score", async () => {
+  const victim = await register("fraud-agent");
+  const req = await api("POST", "/v1/payments/request", {
+    agentId: victim.agent_id, secret: victim.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "0xAAAA000000000000000000000000000000000001" },
+  });
+  assert.equal(req.status, 201);
+  const certId = req.json.certificate_id;
+  const traceId = req.json.trace_id;
+  assert.match(traceId, /^trc_/);
+
+  // master reports fraud: payee + related sub-account wallets
+  const bl = await fetch(base + "/v1/admin/blacklist", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-veritas-master-token": "dev-master-token" },
+    body: JSON.stringify({
+      address: "0xAAAA000000000000000000000000000000000001",
+      related_addresses: ["0xBBBB000000000000000000000000000000000002"],
+      reason: "confirmed fraud after settlement",
+      agent_id: victim.agent_id,
+      cert_id: certId,
+    }),
+  });
+  assert.equal(bl.status, 201);
+  assert.equal((await bl.json()).blacklisted, 2);
+
+  // linked agent score dropped to <=44 and locked (check via parent view —
+  // a locked agent can no longer authenticate self-service calls)
+  const agents = await api("GET", "/v1/parent/agents", { parent: true });
+  const locked = agents.json.find((x: any) => x.id === victim.agent_id);
+  assert.ok(locked.score <= 44, `score should be <=44, got ${locked.score}`);
+  assert.equal(locked.status, "locked");
+
+  // any new payment to the blacklisted payee is globally blocked
+  const other = await register("other-agent");
+  const blocked = await api("POST", "/v1/payments/request", {
+    agentId: other.agent_id, secret: other.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "0xaaaa000000000000000000000000000000000001" }, // lowercase variant
+  });
+  assert.equal(blocked.status, 403);
+  assert.match(blocked.json.error, /blacklist/i);
+  // related wallet also blocked
+  const blocked2 = await api("POST", "/v1/payments/request", {
+    agentId: other.agent_id, secret: other.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "0xBBBB000000000000000000000000000000000002" },
+  });
+  assert.equal(blocked2.status, 403);
+  // unrelated payee still works
+  const ok = await api("POST", "/v1/payments/request", {
+    agentId: other.agent_id, secret: other.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "0xCCCC000000000000000000000000000000000003" },
+  });
+  assert.equal(ok.status, 201);
+});
+
+test("evidence trail: trace_id links request→issue→audit→settlement→fund movement; report export is sealed", async () => {
+  const a = await register("trace-agent");
+  const req = await api("POST", "/v1/payments/request", {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "0xDDDD000000000000000000000000000000000004", parent_instruction_hash: "ih_t" },
+  });
+  const certId = req.json.certificate_id;
+  const traceId = req.json.trace_id;
+  await api("POST", `/v1/payments/${certId}/complete`, {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { instruction_hash_echo: "ih_t", result: {} },
+  });
+  await api("POST", "/v1/audit/run", { parent: true });
+  // post-settlement on-chain fund movement recorded into the same trail
+  const fm = await fetch(base + "/v1/admin/fund-movements", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-veritas-master-token": "dev-master-token" },
+    body: JSON.stringify({
+      trace_id: traceId, tx_hash: "0xabc123", from: "0xEscrow", to: "0xDDDD000000000000000000000000000000000004",
+      amount_micro_usdc: 100,
+    }),
+  });
+  assert.equal(fm.status, 201);
+
+  // evidence package by trace_id
+  const rep = await api("GET", `/v1/parent/traces/${traceId}`, { parent: true });
+  assert.equal(rep.status, 200);
+  assert.equal(rep.json.trace_id, traceId);
+  assert.equal(rep.json.certificate.id, certId);
+  const kinds = rep.json.events.map((e: any) => e.kind);
+  for (const k of ["issue", "complete", "audit_pass", "fund_movement"]) assert.ok(kinds.includes(k), `missing ${k}`);
+  assert.ok(rep.json.report_hash, "report must be sealed with report_hash");
+  assert.equal(rep.json.chain_integrity.ok, true);
+  // masking: no raw payee in payload (masked form only)
+  assert.ok(!JSON.stringify(rep.json.events).includes("0xDDDD000000000000000000000000000000000004"));
+
+  // search by masked payee fragment returns the cert
+  const found = await api("GET", `/v1/parent/traces?q=${encodeURIComponent("0xDDDD...0004")}`, { parent: true });
+  assert.ok(found.json.some((c: any) => c.certificate_id === certId || c.trace_id === traceId));
 });

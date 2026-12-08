@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
   sha256Hex, hmacHex, randomSecret, newId, verifySignature,
-  RATE_LIMIT_WINDOW_SEC, RATE_LIMIT_MAX,
+  RATE_LIMIT_WINDOW_SEC,
 } from "./crypto";
 import { slaDeadline, tierOf, publicView, cleanBonus, applyViolation } from "./lib";
 import {
@@ -26,6 +26,7 @@ interface CertRow {
   sla_deadline: number | null; parent_instruction_hash: string; payload_hash: string;
   score_at_issue: number; guarantee: number; created_at: number; completed_at: number | null; settled_at: number | null;
   payment_fee_micro_usdc: number;
+  strict_audit: number; trace_id: string | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -67,6 +68,12 @@ function summarizeLog(kind: string, payloadRaw: string, refId: string | null): s
     case "feature_flag": return `機能フラグ変更（マスター操作）：${p.key} → ${p.enabled ? "ON" : "OFF"}`;
     case "parent_approve": return `親がフリーズ証明書を承認・発行${ref}`;
     case "parent_reject": return `親がフリーズ証明書を却下${ref}`;
+    case "strict_audit":
+      return `同一取引相手への高頻度アクセス検知（${p.count ?? "?"}回/10秒）：厳格監査モードへ移行${ref}`;
+    case "blacklist":
+      return `ブラックリスト登録：${p.addresses ?? "?"}（${p.reason ?? "不正確定"}）— スコア44点以下へ引下げ・グローバルブロック${ref}`;
+    case "fund_movement":
+      return `清算後の資金移動を記録：tx=${p.tx_hash ?? "-"} ${p.from ?? "?"} → ${p.to ?? "?"}（${(Number(p.amount_micro_usdc) / 1e6).toFixed(2)} USDC）${ref}`;
     default: return kind;
   }
 }
@@ -168,7 +175,7 @@ async function sweepExpired(db: D1Database) {
   for (const c of overdue) {
     await db.prepare("UPDATE certificates SET status = 'expired' WHERE id = ?").bind(c.id).run();
     await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "expire", refId: c.id,
-      payload: { sla_deadline: c.sla_deadline } });
+      payload: { sla_deadline: c.sla_deadline, trace_id: c.trace_id ?? null } });
     await alert(db, c.agent_id, c.parent_id, "sla_expired", `証明書 ${c.id} が納期タイムアウトで自動無効化されました`);
   }
   return overdue.length;
@@ -195,8 +202,22 @@ async function runAudit(db: D1Database) {
         payload: { stage: "settlement", chain_ok: chain.ok } });
     } else {
       await db.prepare("UPDATE certificates SET settled_at = ? WHERE id = ?").bind(nowSec(), c.id).run();
-      await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_pass", refId: c.id,
-        payload: { stage: "settlement" } });
+      // strict-audit certificates get an extra-strength settlement check:
+      // the strict_audit_mode log must exist for this cert.
+      const strictLog = c.strict_audit
+        ? await db.prepare("SELECT 1 AS x FROM audit_logs WHERE kind = 'strict_audit' AND ref_id = ? LIMIT 1").bind(c.id).first()
+        : { x: 1 };
+      if (c.strict_audit && !strictLog) {
+        violations++;
+        await db.prepare("UPDATE certificates SET status = 'cancelled' WHERE id = ?").bind(c.id).run();
+        const agent = await getAgent(db, c.agent_id);
+        if (agent) await recordViolation(db, agent, c.id, "strict-audit settlement check failed (missing strict_audit log)");
+        await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_fail", refId: c.id,
+          payload: { stage: "settlement_strict", reason: "strict_audit log missing", trace_id: c.trace_id ?? null } });
+      } else {
+        await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_pass", refId: c.id,
+          payload: { stage: c.strict_audit ? "settlement_strict" : "settlement", trace_id: c.trace_id ?? null } });
+      }
     }
   }
   return { audited: pending.length, violations };
@@ -258,6 +279,8 @@ async function transactionsFor(db: D1Database, agentId: string) {
       sla_deadline_unix: c.sla_deadline,
       completed_at_unix: c.completed_at,
       guarantee: !!c.guarantee,
+      strict_audit: !!c.strict_audit,
+      trace_id: c.trace_id ?? null,
       payment_fee_micro_usdc: c.payment_fee_micro_usdc ?? 0,
       score_at_issue: c.score_at_issue,
       payee_masked: payeeMasked,
@@ -457,6 +480,12 @@ app.post("/v1/payments/request", async (c) => {
   if (wantsGuarantee && !(await isGuaranteeEnabled(db)))
     return c.json({ error: "保証機能は初期ロック（準備中）のため利用できません" }, 403);
 
+  // Global blacklist: fraud-confirmed counterparties & related wallets are
+  // blocked from ALL payment requests platform-wide.
+  const payeeNorm = String(payee).trim().toLowerCase();
+  const bl = await db.prepare("SELECT 1 AS x FROM blacklist WHERE address_norm = ?").bind(payeeNorm).first();
+  if (bl) return c.json({ error: "blacklisted counterparty (fraud-confirmed)" }, 403);
+
   const t = nowSec();
   const rawBody = (c as any).veritasRawBody ?? "";
   const payloadHash = await sha256Hex(rawBody);
@@ -465,20 +494,23 @@ app.post("/v1/payments/request", async (c) => {
       ? parent_instruction_hash
       : await sha256Hex(`implicit-instruction|${agent.id}|${t}`);
 
-  // consecutive-transaction detection
-  const scopes = [`agent:${agent.id}`];
-  if (agent.parent_id) scopes.push(`parent:${agent.parent_id}`);
-  let rateHit = false;
-  for (const scope of scopes) {
-    const row = await db.prepare(
-      "SELECT COUNT(*) c FROM rate_events WHERE scope = ? AND created_at > ?"
-    ).bind(scope, t - RATE_LIMIT_WINDOW_SEC).first<{ c: number }>();
-    if ((row?.c ?? 0) >= RATE_LIMIT_MAX) rateHit = true;
-    await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)")
-      .bind(scope, agent.id, t).run();
-  }
+  // ---- pair-based velocity guard: same agent → same recipient, 10s window ----
+  // 1–4 req/10s: pass · 5–14: pass + strict-audit mode · 15+: freeze + alert
+  const PAIR_STRICT_MIN = 5;
+  const PAIR_FREEZE_AT = 15;
+  const pairScope = `pair:${agent.id}:${(await sha256Hex(payeeNorm)).slice(0, 24)}`;
+  const prior = await db.prepare(
+    "SELECT COUNT(*) c FROM rate_events WHERE scope = ? AND created_at > ?"
+  ).bind(pairScope, t - RATE_LIMIT_WINDOW_SEC).first<{ c: number }>();
+  const pairCount = (prior?.c ?? 0) + 1;
+  await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)")
+    .bind(pairScope, agent.id, t).run();
+
+  const rateHit = pairCount >= PAIR_FREEZE_AT;
+  const strictAudit = !rateHit && pairCount >= PAIR_STRICT_MIN;
 
   const certId = newId("cert");
+  const traceId = newId("trc");
   const status = rateHit ? "frozen" : "issued";
   const deadline = rateHit ? null : slaDeadline(job_type, t);
 
@@ -489,22 +521,29 @@ app.post("/v1/payments/request", async (c) => {
     `INSERT INTO certificates
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-      payment_fee_micro_usdc, created_at)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payment_fee_micro_usdc, strict_audit, trace_id, created_at)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-    feeMicro, t).run();
+    feeMicro, strictAudit ? 1 : 0, traceId, t).run();
 
   await appendLog(db, {
     agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
     refId: certId,
-    payload: { amount_micro_usdc, job_type, payee: maskPayee(payee), memo_hash: memo ? await sha256Hex(String(memo)) : null, instruction_hash: instructionHash },
+    payload: { amount_micro_usdc, job_type, payee: maskPayee(payee), memo_hash: memo ? await sha256Hex(String(memo)) : null, instruction_hash: instructionHash, trace_id: traceId, pair_count: pairCount },
   });
+
+  if (strictAudit) {
+    await appendLog(db, {
+      agentId: agent.id, parentId: agent.parent_id, kind: "strict_audit", refId: certId,
+      payload: { count: pairCount, payee: maskPayee(payee), trace_id: traceId },
+    });
+  }
 
   if (rateHit) {
     await alert(db, agent.id, agent.parent_id, "rate_limit",
-      `10秒以内の連続リクエストを検知し証明書 ${certId} をフリーズしました`);
-    return c.json({ certificate_id: certId, status: "frozen", reason: "rate_limit", message: "parent approval required" }, 202);
+      `同一取引相手への10秒以内${pairCount}回目のリクエストを検知し証明書 ${certId} をフリーズしました（要検査）`);
+    return c.json({ certificate_id: certId, status: "frozen", reason: "rate_limit", message: "parent approval required", trace_id: traceId }, 202);
   }
   return c.json({
     certificate_id: certId, status: "issued",
@@ -512,6 +551,8 @@ app.post("/v1/payments/request", async (c) => {
     amount_micro_usdc, job_type, score_at_issue: agent.score,
     payment_fee_micro_usdc: feeMicro,
     platform_fee_bps: 150,
+    trace_id: traceId,
+    strict_audit: strictAudit,
   }, 201);
 });
 
@@ -539,7 +580,7 @@ app.post("/v1/payments/:id/complete", async (c) => {
   const executionHash = await sha256Hex(`${cert.parent_instruction_hash}|${JSON.stringify(result ?? {})}`);
   await db.prepare("UPDATE certificates SET status = 'completed', completed_at = ? WHERE id = ?").bind(t, cert.id).run();
   await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "complete", refId: cert.id,
-    payload: { execution_hash: executionHash, result_hash: await sha256Hex(JSON.stringify(result ?? {})) } });
+    payload: { execution_hash: executionHash, result_hash: await sha256Hex(JSON.stringify(result ?? {})), trace_id: cert.trace_id ?? null } });
 
   const bonus = cleanBonus(agent.score);
   await setScore(db, agent.id, agent.score + bonus, "score_change", cert.id, { delta: bonus, reason: "正常完了・時間差監査パス" });
@@ -749,6 +790,141 @@ app.get("/v1/parent/certificates", async (c) => {
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { results } = await c.env.DB.prepare("SELECT * FROM certificates ORDER BY created_at DESC LIMIT 200").all();
   return c.json(results);
+});
+
+// ---------- post-settlement fraud: blacklist cascade ----------
+app.post("/v1/admin/blacklist", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const db = c.env.DB;
+  const { address, related_addresses, reason, agent_id, cert_id } = await c.req.json().catch(() => ({}));
+  if (!address || typeof address !== "string")
+    return c.json({ error: "address required" }, 400);
+  const cert = cert_id
+    ? await db.prepare("SELECT * FROM certificates WHERE id = ? OR trace_id = ?").bind(cert_id, cert_id).first<CertRow>()
+    : null;
+  const traceId = cert?.trace_id ?? null;
+  const addresses = [address, ...(Array.isArray(related_addresses) ? related_addresses : [])]
+    .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+  const t = nowSec();
+  const affectedAgents: string[] = [];
+  for (const raw of addresses) {
+    const norm = raw.trim().toLowerCase();
+    let linked = agent_id ?? null;
+    if (!linked) {
+      const byId = await getAgent(db, norm);
+      const byName = await db.prepare("SELECT id FROM agents WHERE lower(name) = ?").bind(norm).first<{ id: string }>();
+      linked = byId?.id ?? byName?.id ?? null;
+    }
+    await db.prepare(
+      `INSERT INTO blacklist (address_norm, address_masked, agent_id, reason, cert_id, trace_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(address_norm) DO UPDATE SET agent_id = COALESCE(blacklist.agent_id, excluded.agent_id)`
+    ).bind(norm, maskPayee(raw.trim()), linked, reason ?? null, cert?.id ?? cert_id ?? null, traceId, t).run();
+    if (linked) affectedAgents.push(linked);
+  }
+  for (const aid of [...new Set(affectedAgents)]) {
+    const ag = await getAgent(db, aid);
+    if (!ag) continue;
+    const newScore = Math.min(ag.score, 44);
+    if (newScore !== ag.score)
+      await setScore(db, aid, newScore, "blacklist", cert?.id, { delta: newScore - ag.score, reason: reason ?? "blacklist cascade" });
+    await db.prepare("UPDATE agents SET status = 'locked' WHERE id = ?").bind(aid).run();
+    await alert(db, aid, ag.parent_id, "blacklist", `ブラックリスト連鎖：${maskPayee(address)} に関連するためロック（score → ${newScore}）`);
+  }
+  await appendLog(db, {
+    agentId: "system", kind: "blacklist", refId: cert?.id ?? null,
+    payload: {
+      addresses: addresses.map((a) => maskPayee(a.trim())),
+      count: addresses.length, reason: reason ?? null,
+      agents_affected: [...new Set(affectedAgents)], trace_id: traceId,
+    },
+  });
+  return c.json({ ok: true, blacklisted: addresses.length, agents_affected: [...new Set(affectedAgents)] }, 201);
+});
+
+// record a post-settlement on-chain fund movement into the evidence trail
+app.post("/v1/admin/fund-movements", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const db = c.env.DB;
+  const { cert_id, trace_id, tx_hash, from, to, amount_micro_usdc } = await c.req.json().catch(() => ({}));
+  const cert = (cert_id || trace_id)
+    ? await db.prepare("SELECT * FROM certificates WHERE id = ? OR trace_id = ?").bind(cert_id ?? "", trace_id ?? "").first<CertRow>()
+    : null;
+  if (!cert) return c.json({ error: "certificate/trace not found" }, 404);
+  if (!tx_hash || typeof tx_hash !== "string") return c.json({ error: "tx_hash required" }, 400);
+  await appendLog(db, {
+    agentId: cert.agent_id, parentId: cert.parent_id, kind: "fund_movement", refId: cert.id,
+    payload: {
+      trace_id: cert.trace_id ?? null, tx_hash,
+      from: maskPayee(String(from ?? "")), to: maskPayee(String(to ?? "")),
+      amount_micro_usdc: Number(amount_micro_usdc) || null,
+    },
+  });
+  return c.json({ ok: true, certificate_id: cert.id, trace_id: cert.trace_id }, 201);
+});
+
+// ---------- evidence trail: per-transaction trace timeline + sealed report ----------
+async function traceReport(db: D1Database, cert: CertRow) {
+  const { results: events } = await db.prepare(
+    "SELECT seq, agent_id, kind, ref_id, payload, payload_hash, prev_hash, hash, created_at FROM audit_logs WHERE ref_id = ? ORDER BY seq ASC"
+  ).bind(cert.id).all<any>();
+  const chain = await verifyChain(db);
+  const report: Record<string, unknown> = {
+    report_type: "veritas50-evidence-package",
+    generated_at_utc: new Date(nowSec() * 1000).toISOString(),
+    trace_id: cert.trace_id,
+    certificate: {
+      id: cert.id, agent_id: cert.agent_id, parent_id: cert.parent_id,
+      amount_micro_usdc: cert.amount_micro_usdc, currency: cert.currency,
+      job_type: cert.job_type, status: cert.status,
+      created_at_utc: new Date(cert.created_at * 1000).toISOString(),
+      completed_at_utc: cert.completed_at ? new Date(cert.completed_at * 1000).toISOString() : null,
+      settled_at_utc: cert.settled_at ? new Date(cert.settled_at * 1000).toISOString() : null,
+      sla_deadline_utc: cert.sla_deadline ? new Date(cert.sla_deadline * 1000).toISOString() : null,
+      strict_audit: !!cert.strict_audit,
+      payment_fee_micro_usdc: cert.payment_fee_micro_usdc ?? 0,
+      guarantee: !!cert.guarantee,
+      evidence: { payload_hash: cert.payload_hash, instruction_hash: cert.parent_instruction_hash },
+    },
+    events: await Promise.all(events.map(async (e: any) => {
+      let p: Record<string, unknown> = {};
+      try { p = sanitizePayload(JSON.parse(e.payload)); } catch { /* keep empty */ }
+      return {
+        seq: e.seq, kind: e.kind, agent_id: e.agent_id,
+        at_utc: new Date(e.created_at * 1000).toISOString(),
+        payload: p, payload_hash: e.payload_hash, prev_hash: e.prev_hash, hash: e.hash,
+      };
+    })),
+    chain_integrity: chain,
+  };
+  report.report_hash = await sha256Hex(JSON.stringify(report));
+  return report;
+}
+
+app.get("/v1/parent/traces/:id", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const cert = await c.env.DB.prepare("SELECT * FROM certificates WHERE id = ? OR trace_id = ?")
+    .bind(c.req.param("id"), c.req.param("id")).first<CertRow>();
+  if (!cert) return c.json({ error: "trace not found" }, 404);
+  return c.json(await traceReport(c.env.DB, cert));
+});
+
+app.get("/v1/parent/traces", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const q = String(c.req.query("q") ?? "").trim();
+  if (!q) return c.json({ error: "q required (cert_id / trace_id / agent_id / payee)" }, 400);
+  const payeeMasked = maskPayee(q);
+  const { results } = await c.env.DB.prepare(
+    `SELECT DISTINCT c.* FROM certificates c
+     LEFT JOIN audit_logs l ON l.ref_id = c.id AND l.kind = 'issue'
+     WHERE c.id = ? OR c.trace_id = ? OR c.agent_id = ? OR l.payload LIKE ?
+     ORDER BY c.created_at DESC LIMIT 50`
+  ).bind(q, q, q, `%${payeeMasked}%`).all<CertRow>();
+  return c.json(results.map((c) => ({
+    certificate_id: c.id, trace_id: c.trace_id, agent_id: c.agent_id,
+    status: c.status, amount_micro_usdc: c.amount_micro_usdc,
+    strict_audit: !!c.strict_audit, created_at_utc: new Date(c.created_at * 1000).toISOString(),
+  })));
 });
 
 app.get("/health", (c) => c.json({ ok: true, service: "veritas50-api", runtime: "cloudflare-workers" }));

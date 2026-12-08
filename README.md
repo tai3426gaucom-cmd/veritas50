@@ -116,7 +116,9 @@ npm run pages:deploy -w apps/web      # wrangler pages deploy out
 ### コア防御エンジン（`apps/server` Express+node:sqlite / `apps/worker` Hono+D1、同一API仕様）
 
 - **タイムスタンプ＆暗号署名検証**: `timestamp`(UTC±10秒)＋使い捨て`nonce`＋HMAC-SHA256署名を canonical 文字列 `timestamp.nonce.METHOD/path.sha256(rawBody)` で検証。リプレイ・期限切れ・改ざんは即座に拒否。
-- **連続取引検知**: 同一AIまたは同一親IDから10秒以内に2回目のリクエスト → 証明書 `frozen`（保留）＋親へアラート。親が承認/却下可能。
+- **連続取引検知（ペア単位2段階）**: カウントは `agent_id + 取引相手(recipient)` のペア単位。**5〜14回/10秒**は取引を通しつつ `strict_audit`（厳格監査モード）へ自動移行し清算前チェックを強化、**15回目/10秒**で証明書を `frozen`＋親へ要検査アラート。別の取引相手への連続リクエストは正常な並列業務として許可。
+- **事後追跡＆ブラックリスト連鎖**: 清算後の不正確定時、マスターが `POST /v1/admin/blacklist` で対象＋関連ウォレットを登録 → 全APIでの新規支払をグローバル403ブロック、リンク先エージェントはスコア≤44へ即時引下げ＋ロック。
+- **証拠トレース＆証拠パッケージ**: 全証明書に `trace_id` を付与し、発行→監査→清算→オンチェーン資金移動（`fund_movement`）までをハッシュチェーンで数珠つなぎ。`GET /v1/parent/traces/:id` が `report_hash` 封印付き・機密マスク済みの第三者提出用JSONを返却。管理画面にトレース検索＋証拠ダウンロードUI。
 - **証明書発行＆SLA管理**: 検査パスで `issued` 状態の Veritas Certificate を発行。job_type別デッドライン（light: 210秒 / medium: 1020秒 / heavy: 4500秒＝作業時間＋バッファ）。期限切れは sweeper が自動 `expired` 化。
 - **時間差の複数回ログ監査**: ①完了報告時に `parent_instruction_hash` エコー照合（不一致＝違反）②清算前 `POST /v1/audit/run` でハッシュチェーン整合性＋完了ログ再検証。全ログは `prev_hash` 連鎖の改ざん検知型。
 - **4段階信用スコア＆親子連帯**: 新規50点。正常完了で最大+5点。初回違反は最大-5点（50→45）猶予、連続違反で44点以下→親AI・兄弟AIへ-10点連座＋ロック。区分: 85-100 Verified（バッジ公開）/ 61-84 / 45-60 / 1-44 制限ロック（非公開・サイレントブロック）。
@@ -171,7 +173,9 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 | GET | `/v1/parent/agents/:id/score-history` `/v1/parent/agents/:id/transactions` `/v1/parent/agents/:id/usage` | parent token | 配下AIの評価・証拠ログ・API利用量 |
 | GET | `/v1/parent/*` | parent token | 管理系（agents/alerts/certificates/policies/audit） |
 | POST | `/v1/audit/run` | parent token | 時差監査②＋SLA sweeper |
-| GET | `/v1/settlement/queue` | parent token | バッチ清算キュー |
+| GET | `/v1/settlement/queue` | parent token | バッチ清算キュー（手数料集計付き） |
+| GET | `/v1/parent/traces/:id` `/v1/parent/traces?q=` | parent token | 証拠トレース：タイムライン＋封印済み証拠パッケージ／検索 |
+| POST | `/v1/admin/blacklist` `/v1/admin/fund-movements` | master token | ブラックリスト連鎖／清算後資金移動の証拠記録 |
 
 環境変数: `PORT`(8787) / `VERITAS_DB`(data/veritas.db) / `VERITAS_PARENT_TOKEN`(dev-parent-token) / `VERITAS_MASTER_TOKEN`(dev-master-token・保証機能フラグの解禁権限) / `VERITAS50_API_URL`(MCP用) / `PRIVATE_KEY`・`BASESCAN_API_KEY`・`USDC_ADDRESS`(contractsデプロイ用)。
 

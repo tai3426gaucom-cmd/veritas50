@@ -43,6 +43,9 @@ const en: Dict = {
   usageTitle: "API usage this month",
   usageMonth: "Month", usageCalls: "API calls", usageFree: "Free tier",
   usageBillable: "Billable calls", usageAccrued: "Accrued usage fee (micro-USDC)", usageRate: "Rate",
+  strictBadge: "STRICT", strictMode: "Strict audit mode",
+  evBtn: "Evidence", traceSearchPh: "Search trace / cert / payee…",
+  traceTitle: "Evidence package (sealed)", downloadJson: "Download JSON", evNoResult: "No matching traces", traceGo: "Search",
 
   guaranteeTitle: "Guarantee Feature",
   guaranteeLocked: "Guarantee feature: currently locked (initial restriction / pool-building phase)",
@@ -132,6 +135,9 @@ const ja: Dict = {
   usageTitle: "今月のAPI利用状況",
   usageMonth: "対象月", usageCalls: "API呼出回数", usageFree: "無料枠",
   usageBillable: "課金対象回数", usageAccrued: "累計利用料（micro-USDC）", usageRate: "単価",
+  strictBadge: "厳格監査", strictMode: "厳格監査モード",
+  evBtn: "証拠", traceSearchPh: "trace_id / 証明書ID / 取引相手で検索…",
+  traceTitle: "証拠パッケージ（封印済み）", downloadJson: "JSONをダウンロード", evNoResult: "一致するトレースがありません", traceGo: "検索",
 
   guaranteeTitle: "保証機能",
   guaranteeLocked: "保証機能：現在ロック中（初期制限・プール積立フェーズ）",
@@ -207,6 +213,9 @@ const zh: Dict = {
   usageTitle: "本月API用量",
   usageMonth: "月份", usageCalls: "API调用次数", usageFree: "免费额度",
   usageBillable: "计费调用", usageAccrued: "累计使用费(micro-USDC)", usageRate: "单价",
+  strictBadge: "严格审计", strictMode: "严格审计模式",
+  evBtn: "证据", traceSearchPh: "搜索 trace / 证书 / 收款方…",
+  traceTitle: "证据包（已封签）", downloadJson: "下载JSON", evNoResult: "无匹配的追踪记录", traceGo: "搜索",
   guaranteeTitle: "担保功能",
   guaranteeLocked: "担保功能：当前锁定中（初期限制/资金池积累阶段）",
   guaranteeEnabledLabel: "担保功能：已启用",
@@ -268,6 +277,9 @@ const ko: Dict = {
   usageTitle: "이번 달 API 사용량",
   usageMonth: "월", usageCalls: "API 호출 수", usageFree: "무료 한도",
   usageBillable: "과금 호출", usageAccrued: "누적 사용료(micro-USDC)", usageRate: "단가",
+  strictBadge: "엄격 감사", strictMode: "엄격 감사 모드",
+  evBtn: "증거", traceSearchPh: "trace / 증명서 / 수취인 검색…",
+  traceTitle: "증거 패키지(봉인됨)", downloadJson: "JSON 다운로드", evNoResult: "일치하는 추적 없음", traceGo: "검색",
   guaranteeTitle: "보증 기능",
   guaranteeLocked: "보증 기능: 현재 잠금 상태(초기 제한/풀 조성 단계)",
   guaranteeEnabledLabel: "보증 기능: 활성화됨",
@@ -329,6 +341,9 @@ const es: Dict = {
   usageTitle: "Uso de API este mes",
   usageMonth: "Mes", usageCalls: "Llamadas API", usageFree: "Cuota gratuita",
   usageBillable: "Llamadas facturables", usageAccrued: "Tarifa acumulada (micro-USDC)", usageRate: "Tarifa",
+  strictBadge: "ESTRICTO", strictMode: "Modo auditoría estricta",
+  evBtn: "Evidencia", traceSearchPh: "Buscar trace / certificado / pagador…",
+  traceTitle: "Paquete de evidencia (sellado)", downloadJson: "Descargar JSON", evNoResult: "Sin trazas coincidentes", traceGo: "Buscar",
   guaranteeTitle: "Función de garantía",
   guaranteeLocked: "Función de garantía: bloqueada actualmente (restricción inicial / fase de acumulación del fondo)",
   guaranteeEnabledLabel: "Función de garantía: activada",
@@ -390,6 +405,9 @@ const fr: Dict = {
   usageTitle: "Utilisation API ce mois-ci",
   usageMonth: "Mois", usageCalls: "Appels API", usageFree: "Quota gratuit",
   usageBillable: "Appels facturables", usageAccrued: "Frais accumulés (micro-USDC)", usageRate: "Tarif",
+  strictBadge: "STRICT", strictMode: "Mode audit strict",
+  evBtn: "Preuve", traceSearchPh: "Rechercher trace / certificat / bénéficiaire…",
+  traceTitle: "Dossier de preuve (scellé)", downloadJson: "Télécharger JSON", evNoResult: "Aucune trace correspondante", traceGo: "Rechercher",
   guaranteeTitle: "Fonction de garantie",
   guaranteeLocked: "Fonction de garantie : actuellement verrouillée (restriction initiale / phase de constitution du fonds)",
   guaranteeEnabledLabel: "Fonction de garantie : activée",
@@ -451,6 +469,9 @@ const de: Dict = {
   usageTitle: "API-Nutzung diesen Monat",
   usageMonth: "Monat", usageCalls: "API-Aufrufe", usageFree: "Kostenloses Kontingent",
   usageBillable: "Abrechenbare Aufrufe", usageAccrued: "Kumulierte Nutzungsgebühr (Micro-USDC)", usageRate: "Satz",
+  strictBadge: "STRICT", strictMode: "Strenger Audit-Modus",
+  evBtn: "Nachweis", traceSearchPh: "Trace / Zertifikat / Empfänger suchen…",
+  traceTitle: "Nachweispaket (versiegelt)", downloadJson: "JSON herunterladen", evNoResult: "Keine passenden Spuren", traceGo: "Suchen",
   guaranteeTitle: "Garantie-Funktion",
   guaranteeLocked: "Garantie-Funktion: derzeit gesperrt (Anfangsbeschränkung / Pool-Aufbauphase)",
   guaranteeEnabledLabel: "Garantie-Funktion: aktiviert",
@@ -512,6 +533,9 @@ const pt: Dict = {
   usageTitle: "Uso da API este mês",
   usageMonth: "Mês", usageCalls: "Chamadas à API", usageFree: "Cota gratuita",
   usageBillable: "Chamadas faturáveis", usageAccrued: "Taxa acumulada (micro-USDC)", usageRate: "Tarifa",
+  strictBadge: "ESTRITO", strictMode: "Modo auditoria rigorosa",
+  evBtn: "Evidência", traceSearchPh: "Pesquisar trace / certificado / recebedor…",
+  traceTitle: "Pacote de evidência (selado)", downloadJson: "Baixar JSON", evNoResult: "Nenhuma trilha correspondente", traceGo: "Pesquisar",
   guaranteeTitle: "Recurso de garantia",
   guaranteeLocked: "Recurso de garantia: bloqueado no momento (restrição inicial / fase de formação do fundo)",
   guaranteeEnabledLabel: "Recurso de garantia: ativado",
@@ -573,6 +597,9 @@ const hi: Dict = {
   usageTitle: "इस माह API उपयोग",
   usageMonth: "माह", usageCalls: "API कॉल", usageFree: "मुफ़्त सीमा",
   usageBillable: "बिल करने योग्य कॉल", usageAccrued: "संचित उपयोग शुल्क (micro-USDC)", usageRate: "दर",
+  strictBadge: "स्ट्रिक्ट", strictMode: "स्ट्रिक्ट ऑडिट मोड",
+  evBtn: "साक्ष्य", traceSearchPh: "ट्रेस / प्रमाणपत्र / प्राप्तकर्ता खोजें…",
+  traceTitle: "साक्ष्य पैकेज (सील्ड)", downloadJson: "JSON डाउनलोड", evNoResult: "कोई मेल खाती ट्रेस नहीं", traceGo: "खोजें",
   guaranteeTitle: "गारंटी सुविधा",
   guaranteeLocked: "गारंटी सुविधा: वर्तमान में लॉक (प्रारंभिक प्रतिबंध / पूल-निर्माण चरण)",
   guaranteeEnabledLabel: "गारंटी सुविधा: सक्षम",
@@ -710,12 +737,18 @@ export function summarizeLogL(kind: string, payload: Record<string, unknown> | u
     case "issue":
       return `${usdc(p.amount_micro_usdc)} ${lang === "ja" ? "の証明書発行" : "certificate issued"} (${p.job_type} · ${lang === "ja" ? "時刻一致OK・署名有効" : "time-match OK · signature valid"})${ref}`;
     case "rate_limit_freeze":
-      return lang === "ja" ? `10秒以内の連続リクエスト検知により自動フリーズ${ref}` : `Auto-frozen: 2nd request within 10s${ref}`;
+      return lang === "ja"
+        ? `同一取引相手への10秒以内${p.pair_count ?? 15}回目のリクエストを検知し自動フリーズ${ref}`
+        : `Auto-frozen: ${p.pair_count ?? 15}th request to same recipient within 10s${ref}`;
     case "complete":
       return `${lang === "ja" ? "完了報告：実行証拠ハッシュ記録" : "Completion: execution evidence hash recorded"} (result_hash=${short(p.result_hash ?? p.result ? "hash" : null)})${ref}`;
     case "expire": return `${lang === "ja" ? "SLA納期タイムアウトにより証明書を自動無効化" : "Certificate auto-invalidated on SLA timeout"}${ref}`;
-    case "audit_pass":
-      return `${lang === "ja" ? "時間差監査パス" : "Time-lag audit passed"} (${p.stage === "settlement" ? (lang === "ja" ? "清算前再検証" : "pre-settlement re-check") : (lang === "ja" ? "検証" : "check")})`;
+    case "audit_pass": {
+      const stage = p.stage === "settlement_strict"
+        ? (lang === "ja" ? "厳格監査モード清算前再検証" : "strict-audit pre-settlement re-check")
+        : p.stage === "settlement" ? (lang === "ja" ? "清算前再検証" : "pre-settlement re-check") : (lang === "ja" ? "検証" : "check");
+      return `${lang === "ja" ? "時間差監査パス" : "Time-lag audit passed"} (${stage})`;
+    }
     case "audit_fail":
       return `${lang === "ja" ? "時間差監査NG" : "Time-lag audit FAILED"} (${p.stage ?? "-"})`;
     case "score_change": {
@@ -736,6 +769,16 @@ export function summarizeLogL(kind: string, payload: Record<string, unknown> | u
     case "feature_flag": return `${tk(lang, "lkFlag")}: ${p.key} → ${p.enabled ? "ON" : "OFF"}`;
     case "parent_approve": return `${tk(lang, "lkApprove")}${ref}`;
     case "parent_reject": return `${tk(lang, "lkReject")}${ref}`;
+    case "strict_audit":
+      return lang === "ja"
+        ? `同一取引相手への高頻度アクセス検知（${p.count ?? "?"}回/10秒）：厳格監査モードへ移行${ref}`
+        : `High-frequency access to same counterparty (${p.count ?? "?"}/10s) → strict audit mode${ref}`;
+    case "blacklist":
+      return lang === "ja"
+        ? `ブラックリスト登録：${p.addresses ?? "?"}（${p.reason ?? "不正確定"}）— スコア44点以下へ引下げ・グローバルブロック${ref}`
+        : `Blacklist: ${p.addresses ?? "?"} (${p.reason ?? "fraud confirmed"}) — score ≤44, global block${ref}`;
+    case "fund_movement":
+      return `${lang === "ja" ? "清算後の資金移動を記録" : "Post-settlement fund movement"}: tx=${p.tx_hash ?? "-"} ${p.from ?? "?"} → ${p.to ?? "?"} (${usdc(p.amount_micro_usdc)})${ref}`;
     default: return tk(lang, LOG_KIND_KEY[kind] ?? kind);
   }
 }

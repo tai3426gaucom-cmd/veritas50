@@ -47,6 +47,8 @@ function migrate(db: DB) {
       score_at_issue        INTEGER NOT NULL,
       guarantee             INTEGER NOT NULL DEFAULT 0, -- 1 = guarantee option (fraud cover) attached
       payment_fee_micro_usdc INTEGER NOT NULL DEFAULT 0, -- 1.5% platform fee on the payment amount
+      strict_audit         INTEGER NOT NULL DEFAULT 0, -- 1 = same-recipient high-frequency (5+/10s) strict audit mode
+      trace_id             TEXT,                      -- evidence-trail trace number (trc_...)
       created_at            INTEGER NOT NULL,
       completed_at          INTEGER,
       settled_at            INTEGER
@@ -98,6 +100,16 @@ function migrate(db: DB) {
       updated_at             INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS blacklist (
+      address_norm  TEXT PRIMARY KEY,   -- lowercased counterparty address/wallet
+      address_masked TEXT NOT NULL,     -- display-safe masked form
+      agent_id      TEXT,               -- linked Veritas50 agent, if any
+      reason        TEXT,
+      cert_id       TEXT,               -- originating certificate
+      trace_id      TEXT,
+      created_at    INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS rate_events (
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       scope      TEXT NOT NULL,          -- agent:<id> | parent:<id>
@@ -114,4 +126,12 @@ function migrate(db: DB) {
   if (!cols.some((c) => c.name === "payment_fee_micro_usdc")) {
     db.exec("ALTER TABLE certificates ADD COLUMN payment_fee_micro_usdc INTEGER NOT NULL DEFAULT 0");
   }
+  if (!cols.some((c) => c.name === "strict_audit")) {
+    db.exec("ALTER TABLE certificates ADD COLUMN strict_audit INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "trace_id")) {
+    db.exec("ALTER TABLE certificates ADD COLUMN trace_id TEXT");
+  }
+  // backfill trace ids for pre-existing certificates
+  db.exec("UPDATE certificates SET trace_id = 'trc_' || substr(id, 6) WHERE trace_id IS NULL");
 }
