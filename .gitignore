@@ -9,3 +9,7 @@ data/
 .env
 out/
 .wrangler/
+*.webm
+*.mp4
+video-tmp/
+demo-video-last-frame.png
