@@ -1,0 +1,27 @@
+{
+  "name": "veritas50",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Zero-custody payment guarantee & credit score infrastructure for AI agents",
+  "workspaces": [
+    "apps/server",
+    "apps/mcp",
+    "apps/web",
+    "apps/worker",
+    "contracts"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev -w apps/server",
+    "dev:mcp": "npm run dev -w apps/mcp",
+    "dev:web": "npm run dev -w apps/web",
+    "dev:worker": "npm run dev -w apps/worker",
+    "worker:migrate:local": "npm run db:migrate:local -w apps/worker",
+    "build": "npm run build -w apps/server && npm run build -w apps/mcp",
+    "test": "npm run test -w apps/server",
+    "contracts:test": "npm run test -w contracts",
+    "demo": "node scripts/dev-demo.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

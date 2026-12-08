@@ -1,0 +1,22 @@
+{
+  "name": "@veritas50/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8788",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create veritas50-db",
+    "db:migrate:local": "wrangler d1 migrations apply veritas50-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply veritas50-db --remote",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241205.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.0.0"
+  }
+}

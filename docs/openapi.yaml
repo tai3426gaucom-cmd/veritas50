@@ -1,0 +1,120 @@
+openapi: 3.0.3
+info:
+  title: Veritas50 Core API
+  version: 0.1.0
+  description: Zero-custody payment guarantee & credit score API for AI agents.
+servers:
+  - url: http://localhost:8787
+paths:
+  /v1/agents/register:
+    post:
+      summary: Register an agent (score starts at 50)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                parent_agent_id: { type: string }
+      responses:
+        "201": { description: agent_id + hmac_secret issued }
+  /v1/agents/{id}/score:
+    get:
+      summary: Public score view (only Veritas Verified 85+ exposes badge/score)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: public view }
+  /v1/payments/request:
+    post:
+      summary: Request a payment certificate (signed request required)
+      description: >-
+        Requires headers x-veritas-agent-id, x-veritas-timestamp (±10s UTC),
+        x-veritas-nonce (single-use), x-veritas-signature (HMAC-SHA256 over
+        `timestamp.nonce.METHOD/path.sha256(rawBody)`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_micro_usdc, job_type, payee]
+              properties:
+                amount_micro_usdc: { type: integer }
+                job_type: { type: string, enum: [light, medium, heavy] }
+                payee: { type: string }
+                memo: { type: string }
+                parent_instruction_hash: { type: string }
+      responses:
+        "201": { description: certificate issued with sla_deadline }
+        "202": { description: frozen by rate limit, awaiting parent approval }
+        "401": { description: signature/timestamp/nonce rejected }
+  /v1/payments/{id}/complete:
+    post:
+      summary: Report completion (signed). Must echo parent_instruction_hash.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [instruction_hash_echo]
+              properties:
+                instruction_hash_echo: { type: string }
+                result: { type: object }
+      responses:
+        "200": { description: completed, score bonus applied }
+        "422": { description: audit failed - instruction hash mismatch }
+  /v1/parent/agents:
+    get:
+      summary: (Parent token) List agents with scores/tiers/policies
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+        - { name: parent_id, in: query, schema: { type: string } }
+  /v1/parent/policies:
+    post:
+      summary: (Parent token) Set spending limit / whitelist_only per agent
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_id]
+              properties:
+                agent_id: { type: string }
+                spending_limit_micro: { type: integer }
+                whitelist_only: { type: boolean }
+  /v1/parent/certificates/{id}/release:
+    post:
+      summary: (Parent token) Approve/reject a frozen certificate
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                approve: { type: boolean, default: true }
+  /v1/audit/run:
+    post:
+      summary: (Parent token) Run settlement-time audit + SLA sweep
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+  /v1/parent/audit/verify:
+    get:
+      summary: (Parent token) Verify tamper-evident hash chain
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+  /v1/settlement/queue:
+    get:
+      summary: (Parent token) Certificates cleared for batch settlement
+      parameters:
+        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }

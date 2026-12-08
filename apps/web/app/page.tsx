@@ -1,0 +1,315 @@
+"use client";
+
+import { Fragment, useCallback, useEffect, useState } from "react";
+import {
+  LANGS, DEFAULT_LANG, tk, localizeAlert, localizeReason, summarizeLogL,
+  TIER_KEY, JOB_KEY, CS_KEY, ST_KEY, SLA_KEY_BY_STATUS,
+  type Lang,
+} from "@/lib/i18n";
+
+const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787";
+
+interface Agent {
+  id: string; name: string; parent_id: string | null; score: number; violations: number;
+  status: string; tier: string; policy: { spending_limit_micro: number | null; whitelist_only: number } | null;
+}
+interface Alert { id: number; agent_id: string; kind: string; message: string; read: number; created_at: number }
+interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number }
+interface Log { seq: number; agent_id: string; kind: string; hash: string; created_at: number; summary?: string; detail?: any }
+
+export default function Dashboard() {
+  const [lang, setLang] = useState<Lang>(DEFAULT_LANG);
+  const [token, setToken] = useState("dev-parent-token");
+  const [masterToken, setMasterToken] = useState("");
+  const [flags, setFlags] = useState<{ guarantee_enabled: boolean; guarantee_label: string } | null>(null);
+  const [evalAgent, setEvalAgent] = useState("");
+  const [history, setHistory] = useState<any[]>([]);
+  const [txs, setTxs] = useState<any[]>([]);
+  const [usage, setUsage] = useState<any>(null);
+  const [openLog, setOpenLog] = useState<number | null>(null);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [certs, setCerts] = useState<Cert[]>([]);
+  const [logs, setLogs] = useState<Log[]>([]);
+  const [chain, setChain] = useState<any>(null);
+  const [msg, setMsg] = useState("");
+  const [policyAgent, setPolicyAgent] = useState("");
+  const [policyLimit, setPolicyLimit] = useState("");
+  const [policyWl, setPolicyWl] = useState(false);
+
+  const t = (k: string) => tk(lang, k);
+
+  useEffect(() => {
+    setLang((localStorage.getItem("veritas_lang") as Lang) ?? DEFAULT_LANG);
+    setToken(localStorage.getItem("veritas_token") ?? "dev-parent-token");
+    setMasterToken(localStorage.getItem("veritas_master_token") ?? "");
+  }, []);
+
+  const changeLang = (l: Lang) => {
+    setLang(l);
+    localStorage.setItem("veritas_lang", l);
+  };
+
+  const headers = useCallback(
+    () => ({ "content-type": "application/json", "x-veritas-parent-token": token }),
+    [token]
+  );
+
+  const get = useCallback(async (path: string) => {
+    const r = await fetch(API + path, { headers: headers() });
+    return r.json();
+  }, [headers]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [a, al, c, l, v, f] = await Promise.all([
+        get("/v1/parent/agents"), get("/v1/parent/alerts"),
+        get("/v1/parent/certificates"), get("/v1/parent/audit/logs"),
+        get("/v1/parent/audit/verify"), get("/v1/parent/feature-flags"),
+      ]);
+      setAgents(a); setAlerts(al); setCerts(c); setLogs(l); setChain(v); setFlags(f);
+    } catch (e) { setMsg(t("apiConnErr") + ": " + String(e)); }
+  }, [get]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => { refresh(); const iv = setInterval(refresh, 10000); return () => clearInterval(iv); }, [refresh]);
+
+  const loadEval = useCallback(async (id: string) => {
+    if (!id) { setHistory([]); setTxs([]); setUsage(null); return; }
+    try {
+      const [h, tx, us] = await Promise.all([
+        get(`/v1/parent/agents/${id}/score-history`),
+        get(`/v1/parent/agents/${id}/transactions`),
+        get(`/v1/parent/agents/${id}/usage`),
+      ]);
+      setHistory(h.history ?? []); setTxs(tx.transactions ?? []); setUsage(us);
+    } catch { setHistory([]); setTxs([]); setUsage(null); }
+  }, [get]);
+
+  useEffect(() => { loadEval(evalAgent); }, [evalAgent, loadEval]);
+
+  const post = async (path: string, body: unknown, done?: string) => {
+    const r = await fetch(API + path, { method: "POST", headers: headers(), body: JSON.stringify(body) });
+    setMsg(done ? `${done}: ${r.status}` : `status ${r.status}`);
+    refresh();
+  };
+
+  const saveToken = () => { localStorage.setItem("veritas_token", token); refresh(); };
+
+  const toggleGuarantee = async () => {
+    if (!masterToken) { setMsg(t("enterMaster")); return; }
+    const r = await fetch(`${API}/v1/admin/feature-flags`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-veritas-master-token": masterToken },
+      body: JSON.stringify({ key: "guarantee_enabled", enabled: !flags?.guarantee_enabled }),
+    });
+    setMsg(`${t("flagUpdated")}: ${r.status}`);
+    refresh();
+  };
+
+  return (
+    <main>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+        <h1><span className="grad-text">Veritas50</span><small>{t("subtitle")}</small></h1>
+        <select value={lang} onChange={e => changeLang(e.target.value as Lang)} aria-label="Language">
+          {LANGS.map(l => <option key={l.code} value={l.code}>{l.label}</option>)}
+        </select>
+      </div>
+      <div className="row">
+        <span className="muted">{t("api")}</span><code className="mono">{API}</code>
+        <input value={token} onChange={e => setToken(e.target.value)} placeholder={t("tokenPh")} style={{ width: 220 }} />
+        <button onClick={saveToken}>{t("connect")}</button>
+        <button className="secondary" onClick={refresh}>{t("refresh")}</button>
+        <button className="secondary" onClick={() => post("/v1/audit/run", {}, t("runAudit"))}>{t("runAudit")}</button>
+      </div>
+      {msg && <div className="card muted">{msg}</div>}
+
+      <div className="card">
+        <b>{t("feesTitle")}</b>
+        <div className="muted" style={{ marginTop: 6 }}>
+          • {t("feeBase")}<br />
+          • {t("feeLifi")}<br />
+          • <b>{t("feePay")}</b><br />
+          • <b>{t("feeApi")}</b>
+        </div>
+      </div>
+      {chain && <div className="card muted">{chain.ok ? t("chainOk").replace("{n}", String(chain.checked)) : t("chainBroken").replace("{n}", String(chain.brokenAtSeq))}</div>}
+
+      <div className="card">
+        <b>{t("guaranteeTitle")}</b>{" "}
+        <span className={`badge ${flags?.guarantee_enabled ? "b-verified" : "b-restricted"}`}>
+          {flags?.guarantee_enabled ? t("guaranteeEnabledLabel") : t("guaranteeLocked")}
+        </span>
+        <div className="muted" style={{ marginTop: 6 }}>{t("guaranteeNote")}</div>
+        <div className="row">
+          <input value={masterToken} onChange={e => { setMasterToken(e.target.value); localStorage.setItem("veritas_master_token", e.target.value); }}
+            placeholder={t("masterPh")} style={{ width: 220 }} />
+          <button className={flags?.guarantee_enabled ? "danger" : "secondary"} onClick={toggleGuarantee}>
+            {flags?.guarantee_enabled ? t("relock") : t("unlock")}
+          </button>
+        </div>
+      </div>
+
+      <h2>{t("agentsTitle")}</h2>
+      <table>
+        <thead><tr><th>{t("thId")}</th><th>{t("thName")}</th><th>{t("thScore")}</th><th>{t("thTier")}</th><th>{t("thViolations")}</th><th>{t("thStatus")}</th><th>{t("thPolicy")}</th><th>{t("thActions")}</th></tr></thead>
+        <tbody>
+          {agents.map(a => (
+            <tr key={a.id}>
+              <td className="mono">{a.id}</td><td>{a.name}</td>
+              <td><b>{a.score}</b></td>
+              <td><span className={`badge b-${a.tier}`}>{tk(lang, TIER_KEY[a.tier] ?? a.tier)}</span></td>
+              <td>{a.violations}</td><td>{tk(lang, ST_KEY[a.status] ?? a.status)}</td>
+              <td className="muted">{a.policy ? `limit:${a.policy.spending_limit_micro ?? t("limitInf")} WL:${a.policy.whitelist_only ? t("wlOn") : t("wlOff")}` : t("policyNone")}</td>
+              <td>
+                <button className="secondary" onClick={() => { setPolicyAgent(a.id); }}>{t("setBtn")}</button>
+                <button className="secondary" onClick={() => setEvalAgent(evalAgent === a.id ? "" : a.id)}>{t("evalBtn")}</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {policyAgent && (
+        <div className="card">
+          <b>{t("policyFor")} {policyAgent}</b>
+          <div className="row">
+            <label className="muted">{t("limitLabel")}</label>
+            <input value={policyLimit} onChange={e => setPolicyLimit(e.target.value)} placeholder="例: 1000000" style={{ width: 160 }} />
+            <label><input type="checkbox" checked={policyWl} onChange={e => setPolicyWl(e.target.checked)} /> {t("wlLabel")}</label>
+            <button onClick={() => post("/v1/parent/policies", {
+              agent_id: policyAgent,
+              spending_limit_micro: policyLimit ? Number(policyLimit) : undefined,
+              whitelist_only: policyWl,
+            }, t("policySaved"))}>{t("save")}</button>
+            <button className="secondary" onClick={() => setPolicyAgent("")}>{t("close")}</button>
+          </div>
+        </div>
+      )}
+
+      <h2>{t("alertsTitle")}</h2>
+      <table>
+        <thead><tr><th>{t("thId")}</th><th>{t("thKind")}</th><th>{t("thAgent")}</th><th>{t("thMessage")}</th><th>{t("thRead")}</th></tr></thead>
+        <tbody>
+          {alerts.map(a => (
+            <tr key={a.id}>
+              <td>{a.id}</td><td>{tk(lang, ({ rate_limit: "akRateLimit", violation: "akViolation", score_drop: "akScoreDrop", sla_expired: "akSlaExpired" } as Record<string, string>)[a.kind] ?? a.kind)}</td><td className="mono">{a.agent_id}</td>
+              <td>{localizeAlert(a.kind, a.message, lang)}</td>
+              <td>{a.read ? t("readDone") : <button className="secondary" onClick={() => post(`/v1/parent/alerts/${a.id}/read`, {})}>{t("readBtn")}</button>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <h2>{t("certsTitle")}</h2>
+      <table>
+        <thead><tr><th>{t("thId")}</th><th>{t("thAgent")}</th><th>{t("thAmount")}</th><th>{t("thJobType")}</th><th>{t("thSla")}</th><th>{t("thCertStatus")}</th><th>{t("thActions")}</th></tr></thead>
+        <tbody>
+          {certs.map(c => (
+            <tr key={c.id}>
+              <td className="mono">{c.id}</td><td className="mono">{c.agent_id}</td>
+              <td>{c.amount_micro_usdc}</td><td>{tk(lang, JOB_KEY[c.job_type] ?? c.job_type)}</td>
+              <td className="mono">{c.sla_deadline ? new Date(c.sla_deadline * 1000).toLocaleTimeString() : "-"}</td>
+              <td>{tk(lang, CS_KEY[c.status] ?? c.status)}</td>
+              <td>
+                {c.status === "frozen" && <>
+                  <button onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: true }, t("approve"))}>{t("approve")}</button>
+                  <button className="danger" onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: false }, t("reject"))}>{t("reject")}</button>
+                </>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {evalAgent && (
+        <>
+          <h2>{t("evalTitle")}</h2>
+          <div className="row">
+            <span className="muted">{t("evalTarget")}</span>
+            <select value={evalAgent} onChange={e => setEvalAgent(e.target.value)}>
+              {agents.map(a => <option key={a.id} value={a.id}>{a.name} ({a.id})</option>)}
+            </select>
+          </div>
+          {usage && (
+            <div className="card">
+              <b>{t("usageTitle")}</b>
+              <div className="row" style={{ marginTop: 6 }}>
+                <span className="muted">{t("usageMonth")}</span><span className="mono">{usage.month}</span>
+                <span className="muted">{t("usageCalls")}</span><b>{usage.calls}</b>
+                <span className="muted">{t("usageFree")}</span><span>{usage.free_tier_calls?.toLocaleString()}</span>
+                <span className="muted">{t("usageBillable")}</span><b>{usage.billable_calls}</b>
+                <span className="muted">{t("usageRate")}</span><span className="mono">{usage.rate_micro_usdc_per_call} µUSDC</span>
+                <span className="muted">{t("usageAccrued")}</span><b>{usage.accrued_fee_micro_usdc}</b>
+              </div>
+            </div>
+          )}
+          <table>
+            <thead><tr><th>{t("thTimeUtc")}</th><th>{t("thKind")}</th><th>{t("thTxId")}</th><th>{t("thDelta")}</th><th>{t("thReason")}</th><th>{t("thScoreAfter")}</th></tr></thead>
+            <tbody>
+              {history.map(h => (
+                <tr key={h.seq}>
+                  <td className="mono">{h.at_utc}</td><td>{tk(lang, ({ score_change: "skScoreChange", violation: "skViolation", violation_cascade: "skCascade", lock: "skLock" } as Record<string, string>)[h.kind] ?? h.kind)}</td>
+                  <td className="mono">{h.certificate_id ?? "-"}</td>
+                  <td>{h.delta != null ? (h.delta > 0 ? `+${h.delta}` : h.delta) : "-"}</td>
+                  <td>{localizeReason(h.reason, lang)}</td><td><b>{h.score_after ?? "-"}</b></td>
+                </tr>
+              ))}
+              {history.length === 0 && <tr><td colSpan={6} className="muted">{t("emptyHistory")}</td></tr>}
+            </tbody>
+          </table>
+
+          <h2>{t("txTitle")}</h2>
+          <table>
+            <thead><tr><th>{t("thCertId")}</th><th>{t("thTimeUtc")}</th><th>{t("thSig")}</th><th>{t("thAmount")}</th><th>{t("thCertStatus")}</th><th>{t("thSlaJudge")}</th><th>{t("thCounterparty")}</th><th>{t("thEvidenceHash")}</th></tr></thead>
+            <tbody>
+              {txs.map(tx => (
+                <tr key={tx.certificate_id}>
+                  <td className="mono">{tx.certificate_id}</td>
+                  <td className="mono">{tx.created_at_utc}</td>
+                  <td>{tx.timestamp_verified}</td>
+                  <td>{tx.amount_micro_usdc} {tx.currency}</td>
+                  <td>{tk(lang, CS_KEY[tx.status] ?? tx.status)}{tx.guarantee ? " 🛡" : ""}</td>
+                  <td>{tk(lang, SLA_KEY_BY_STATUS[tx.status] ?? tx.status)}</td>
+                  <td className="mono">{tx.payee_masked ?? "-"}</td>
+                  <td className="mono" title={`payload:${tx.evidence.payload_hash}\ninstruction:${tx.evidence.instruction_hash}\naudit:${tx.evidence.audit_log_hash}`}>
+                    {tx.evidence.audit_log_hash?.slice(0, 12)}…
+                  </td>
+                </tr>
+              ))}
+              {txs.length === 0 && <tr><td colSpan={8} className="muted">{t("emptyTx")}</td></tr>}
+            </tbody>
+          </table>
+          <p className="muted">{t("maskedNote")}</p>
+        </>
+      )}
+
+      <h2>{t("auditTitle")}</h2>
+      <table>
+        <thead><tr><th>{t("thSeq")}</th><th>{t("thAgent")}</th><th>{t("thKind")}</th><th>{t("thEvidenceSummary")}</th><th>{t("thHash")}</th><th>{t("thTime")}</th></tr></thead>
+        <tbody>
+          {logs.map(l => (
+            <Fragment key={l.seq}>
+              <tr onClick={() => setOpenLog(openLog === l.seq ? null : l.seq)} style={{ cursor: "pointer" }}>
+                <td>{l.seq}</td><td className="mono">{l.agent_id}</td><td>{l.kind}</td>
+                <td>{summarizeLogL(l.kind, l.detail?.payload, l.detail?.ref_id ?? null, lang)}</td>
+                <td className="mono">{l.hash?.slice(0, 16)}…</td>
+                <td className="mono">{l.created_at ? new Date(l.created_at * 1000).toLocaleString() : "-"}</td>
+              </tr>
+              {openLog === l.seq && l.detail && (
+                <tr>
+                  <td colSpan={6}>
+                    <div className="card" style={{ margin: "4px 0" }}>
+                      <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>
+{JSON.stringify(l.detail, null, 2)}
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              )}
+            </Fragment>
+          ))}
+        </tbody>
+      </table>
+    </main>
+  );
+}

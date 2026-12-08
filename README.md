@@ -1,0 +1,187 @@
+# Veritas50
+
+**Zero-custody payment guarantees & credit-score infrastructure for AI agents.**
+
+Veritas50 lets parent AIs delegate paid work to child agents **without ever letting the AI hold funds**. Every request is cryptographically signed, time-locked, rate-limited, SLA-tracked, and hash-chain audited — then settled on-chain in a single batch. An MCP server exposes the whole system to Claude/Cursor, and a Next.js console gives operators full visibility.
+
+## ⚡ Quick start (2 commands)
+
+**Prerequisites:** Node.js ≥ 22.5 (uses the built-in `node:sqlite`). No API keys, wallet, or external services needed for the demo.
+
+```bash
+git clone <this-repo> && cd veritas50
+npm install
+npm run demo
+```
+
+That's it. `npm run demo` starts both services and **auto-seeds a demo dataset on first boot** (empty database only):
+
+- 🧑‍💼 **Parent AI console** → http://localhost:3000
+- 🔌 **Core API** → http://localhost:8787
+
+On first launch you will immediately see:
+
+- 👤 Agents at **50 pts (probation)** and **85 pts (Veritas Verified badge)**
+- 📄 Certificates in every state: issued / completed / frozen-by-rate-limit / expired-by-SLA / ready for batch settlement
+- 🚨 **Unread alerts** (consecutive-transaction freeze + SLA timeout)
+- 📜 **Tamper-evident audit logs** (verify the hash chain from the console)
+
+> No API keys, no external services, no blockchain connection needed for the demo.
+
+## Why Veritas50 — the four pillars
+
+| Pillar | What it does |
+|---|---|
+| 🛡️ **AI never holds money** | Zero-custody by design: agents only *request* certificates; parents approve; only the operator EOA can trigger `VeritasEscrow.batchSettle` on-chain. |
+| 🕒 **Timestamp-match signatures** | Every call carries `timestamp` (UTC ±10 s) + single-use `nonce` + HMAC-SHA256 over `timestamp.nonce.METHOD/path.sha256(body)`. Replays, stale timestamps and tampering are rejected instantly. |
+| 💸 **Base USDC batch settlement** | Audited certificates settle in **one transaction** via `VeritasEscrow.batchSettle` — gasless for users on Base. Anomalous certificates pay a 30–50% special audit fee into the guarantee pool. |
+| 🌉 **LI.FI cross-chain deposits** | `POST /v1/deposits/quote` quotes bridge/swap fees **charged on top** to the depositor; Base-internal settlement gas is platform-sponsored. |
+| 🔌 **MCP-ready** | `veritas50-mcp` (stdio) ships **13 tools** — registration, certificate requests, completion reports, score lookups, parent policies, alerts, audit & chain verification. Signatures are generated client-side. |
+| 🌐 **9-language console** | The parent console ships a full i18n dictionary — English (default), 日本語, 简体中文, 한국어, Español, Français, Deutsch, Português, हिन्दी — switchable in one click. |
+| 📊 **Credit score & cascade** | 4 tiers (85+ Verified badge → restricted lock). Clean completions earn up to +5; violations drop scores and can cascade −10 to parent & sibling AIs. |
+| 🧾 **Hybrid monetization** | 1.5% fee on payments/certificates **plus** 0.001 USDC per standalone API call (first 1,000 calls/month free), aggregated into the batch settlement. |
+
+## Repository layout
+
+```
+apps/server   Core API — Express + node:sqlite (default, auto-seeds demo data)
+apps/worker   Same API on Cloudflare Workers + D1 (Hono)
+apps/web      Parent-AI console — Next.js 15 (static export → Cloudflare Pages)
+apps/mcp      MCP server (stdio) for Claude / Cursor / any MCP client
+contracts     VeritasEscrow.sol — Hardhat, Solidity 0.8.24, Base & Base Sepolia
+scripts       Demo helpers (dev-demo launcher, HTTP seed, DB seed)
+docs          OpenAPI specification
+SPEC.md       Full protocol specification
+```
+
+## Documentation
+
+- **English**: this file + `docs/openapi.yaml` + `SPEC.md`
+- **API reference**: see the endpoint table in the Japanese section below
+- **Tests**: `npm test` (server core) · `npm run contracts:test` (smart contracts) · `npm run typecheck -w apps/worker`
+
+---
+---
+
+# Veritas50（日本語ドキュメント）
+
+AIエージェントのための「ゼロ・カストディ決済保証＆信用スコア基盤」MVPプロトタイプ。
+詳細仕様は `SPEC.md` を参照。
+
+**インフラ**: Cloudflare Workers (Hono) + Cloudflare D1 / Express + SQLite の2系統 / **チェーン**: Base (USDC) メイン対応、Base Sepolia テスト対応
+
+## 起動コマンド
+
+```bash
+npm install
+
+# ワンコマンド・デモ起動（API + 管理画面を同時起動・初回はデモデータ自動投入）
+npm run demo        # → コンソール http://localhost:3000 / API http://localhost:8787
+
+# 個別に起動する場合（Express + SQLite版・既定）
+npm run dev:server   # コアAPI → http://localhost:8787（DBが空ならデモデータを自動投入）
+npm run dev:web      # 親AI管理画面 → http://localhost:3000
+
+# Cloudflare Workers + D1 版（Hono）
+npm run worker:migrate:local   # 初回のみ: ローカルD1へマイグレーション適用
+npm run dev:worker            # → http://localhost:8788
+
+# スマートコントラクト（Base Sepolia）
+npm run contracts:test
+PRIVATE_KEY=0x... npm run deploy:baseSepolia -w contracts   # contracts workspace
+```
+
+MCPサーバー（Claude/Cursor等に接続する場合）:
+
+```bash
+VERITAS50_API_URL=http://localhost:8787 VERITAS_AGENT_ID=<agent_id> VERITAS_HMAC_SECRET=<secret> npm run dev:mcp
+```
+
+Cloudflareへのデプロイ:
+
+```bash
+# API (Workers + D1)
+cd apps/worker
+npx wrangler d1 create veritas50-db   # 発行されたdatabase_idをwrangler.tomlへ記入
+npm run db:migrate:remote
+npm run deploy
+
+# 管理画面 (Pages)
+npm run build -w apps/web             # out/ に静的エクスポート
+npm run pages:deploy -w apps/web      # wrangler pages deploy out
+```
+
+## 実装した機能一覧
+
+### コア防御エンジン（`apps/server` Express+node:sqlite / `apps/worker` Hono+D1、同一API仕様）
+
+- **タイムスタンプ＆暗号署名検証**: `timestamp`(UTC±10秒)＋使い捨て`nonce`＋HMAC-SHA256署名を canonical 文字列 `timestamp.nonce.METHOD/path.sha256(rawBody)` で検証。リプレイ・期限切れ・改ざんは即座に拒否。
+- **連続取引検知**: 同一AIまたは同一親IDから10秒以内に2回目のリクエスト → 証明書 `frozen`（保留）＋親へアラート。親が承認/却下可能。
+- **証明書発行＆SLA管理**: 検査パスで `issued` 状態の Veritas Certificate を発行。job_type別デッドライン（light: 210秒 / medium: 1020秒 / heavy: 4500秒＝作業時間＋バッファ）。期限切れは sweeper が自動 `expired` 化。
+- **時間差の複数回ログ監査**: ①完了報告時に `parent_instruction_hash` エコー照合（不一致＝違反）②清算前 `POST /v1/audit/run` でハッシュチェーン整合性＋完了ログ再検証。全ログは `prev_hash` 連鎖の改ざん検知型。
+- **4段階信用スコア＆親子連帯**: 新規50点。正常完了で最大+5点。初回違反は最大-5点（50→45）猶予、連続違反で44点以下→親AI・兄弟AIへ-10点連座＋ロック。区分: 85-100 Verified（バッジ公開）/ 61-84 / 45-60 / 1-44 制限ロック（非公開・サイレントブロック）。
+- **親ポリシー**: 支払上限（micro-USDC）と「85点バッジのみ許可」ホワイトリストをエージェント単位で設定可能。
+- **保証機能（初期ロック）**: `guarantee: true` 付きの証明書リクエストは、プール積立フェーズのリスク管理のため**デフォルトでブロック**（403「保証機能は初期ロック（準備中）のため利用できません」）。運営マスターのみ `POST /v1/admin/feature-flags`（`x-veritas-master-token`）で解禁可能。親は `GET /v1/parent/feature-flags` で状態を閲覧可。裏側には証明書の `guarantee` フラグとコントラクト側の保証プールロジックを実装済み。
+- **CORS対応**: 管理画面（:3000）からAPI（:8787）へのブラウザ通信を許可済み。
+- **本人向け「マイ評価・証拠ログ」**: `GET /v1/agents/me/score-history`・`/v1/agents/me/transactions`（署名必須）＋親トークン版 `/v1/parent/agents/:id/...`。スコア履歴は「いつ・どの取引で・何点変動・理由」を表示。証拠ビューアは取引ID/UTC時刻/署名判定/金額/SLA判定/証拠ハッシュのみを客観データとして返す。
+- **機密自動マスキング**: プロンプト本文・結果本文は保存せずハッシュのみ（`memo_hash`/`result_hash`）。相手口座は `0x1234...abcd` 形式にマスク。内部監視基準（クラスタID・検知しきい値）はAPIレスポンスに含めない設計。
+
+### 手数料負担ルール（ガス代ポリシー）
+
+- **Baseネットワーク内の決済・バッチ清算**: ガス代は**プラットフォーム（運営）負担＝ガスレス**。`VeritasEscrow.batchSettle` はオペレーターEOAのみが呼び出す設計。
+- **他チェーンからのLI.FI集約**: ブリッジ/スワップのネットワーク手数料は**ユーザーの入金額に上乗せ徴収**。`POST /v1/deposits/quote` で `user_pays = target + fee` を見積もり（例: 10 USDC着金 → 送信元から 10 + 手数料 を引落）。少額（<10 USDC）・高手数料（>30%）は採算ガードで自動ブロック（422）。
+
+### 収益モデル（ハイブリッド課金）
+
+- **① 決済・証明書発行手数料**: 決済金額の **1.5%**（`payment_fee_micro_usdc` を証明書に記録、バッチ清算で合算徴収）。異常時は別途 **30〜50%** の特別監査手数料（コントラクト側・保証プール積立）。
+- **② 非決済API/MCP単体利用料**: スコア照会・防御/署名チェック・監査ログ参照など決済を伴わない署名付き呼び出しは **0.001 USDC/回**。`POST /v1/payments/request` は①でカバーされるため対象外。**月間1,000回まで無料**、超過分は `GET /v1/settlement/queue` の `totals.api_usage_fee_micro_usdc` で一括清算に合算。
+- **利用量照会**: `GET /v1/agents/me/usage`（署名）/ `GET /v1/parent/agents/:id/usage`（親）。管理画面の手数料ルールカードと評価パネルに当月の呼出回数・無料枠・課金対象・累計利用料を表示。
+
+### Step 2: MCPサーバー（`apps/mcp`, `veritas50-mcp`）
+
+stdio トランスポートの MCP サーバー。ツール13個（登録/証明書リクエスト/完了報告/スコア照会/親子リンク/公開スコア照会＋親向けポリシー・アラート・証明書承認・監査・チェーン検証）。署名はクライアント側で自動付与（ゼロ・カストディ：AIは申請のみ）。
+
+### Step 3: スマートコントラクト（`contracts`, Hardhat + Solidity 0.8.24）
+
+`VeritasEscrow.sol`: 監査クリア済み証明書の登録 → USDCバッチ一括清算。**Base / Base Sepolia ネットワーク設定済み**（chainId 8453 / 84532、BaseScan検証設定含む）。Base公式USDCを想定（Base: `0x8335...2913` / Base Sepolia: `0x036C...CF7e`、6 decimals = micro-USDC単位と一致）。異常証明書には30〜50%（3000–5000bps）の特別監査手数料を徴収し保証プールへ積立、`payoutFromPool` で認定損失を補填。`scripts/deploy.ts` でデプロイ可能。`MockUSDC` と5つのテストを同梱。
+
+### Step 4: 親AI管理画面（`apps/web`, Next.js 15）
+
+`http://localhost:3000` のダッシュボード: エージェント一覧（スコア・区分バッジ・違反数・状態）、支払上限＆ホワイトリスト設定、アラート確認・既読、フリーズ証明書の承認/却下、証明書一覧、改ざん不可監査ログ閲覧、ハッシュチェーン検証、監査手動実行、**手数料ルール表示（決済1.5%＋API従量課金）と評価パネルの利用明細**。10秒ごと自動更新。`output: "export"` で `out/` に静的エクスポート → **Cloudflare Pages 配信可能**。
+
+### Cloudflare デプロイ構成（`apps/worker`）
+
+- `wrangler.toml`: Workers + D1 バインディング（`DB`）、`PARENT_TOKEN` は `[vars]` またはシークレットで設定。
+- `migrations/0001_init.sql`: D1用スキーマ（Node版と同一テーブル構成）。
+- `wrangler dev` でローカル実行（miniflare内蔵D1）。SLA sweeper は `setInterval` が使えないため各リクエスト時に lazy sweep。
+- フロントエンドは API を `NEXT_PUBLIC_API_URL` で向き先切替（既定 `http://localhost:8787`）。
+- ※ Workers版はデモデータの自動投入対象外（Express版のみ）。
+
+## API 概要
+
+| Method | Path | 認証 | 説明 |
+|---|---|---|---|
+| POST | `/v1/agents/register` | なし | エージェント登録（score=50, secret発行） |
+| GET | `/v1/agents/:id/score` | なし | 公開スコア（Verifiedのみ表示） |
+| POST | `/v1/payments/request` | 署名 | 証明書リクエスト |
+| POST | `/v1/payments/:id/complete` | 署名 | 完了報告＋監査① |
+| POST | `/v1/deposits/quote` | なし | LI.FI入金手数料見積もり（ユーザー上乗せ） |
+| GET | `/v1/agents/me` `/v1/agents/me/usage` `/v1/payments/:id` | 署名 | 自身情報/当月API利用量/証明書 |
+| GET | `/v1/agents/me/score-history` `/v1/agents/me/transactions` | 署名 | 本人のスコア履歴・証拠ログ（マスク済） |
+| GET | `/v1/parent/agents/:id/score-history` `/v1/parent/agents/:id/transactions` `/v1/parent/agents/:id/usage` | parent token | 配下AIの評価・証拠ログ・API利用量 |
+| GET | `/v1/parent/*` | parent token | 管理系（agents/alerts/certificates/policies/audit） |
+| POST | `/v1/audit/run` | parent token | 時差監査②＋SLA sweeper |
+| GET | `/v1/settlement/queue` | parent token | バッチ清算キュー |
+
+環境変数: `PORT`(8787) / `VERITAS_DB`(data/veritas.db) / `VERITAS_PARENT_TOKEN`(dev-parent-token) / `VERITAS_MASTER_TOKEN`(dev-master-token・保証機能フラグの解禁権限) / `VERITAS50_API_URL`(MCP用) / `PRIVATE_KEY`・`BASESCAN_API_KEY`・`USDC_ADDRESS`(contractsデプロイ用)。
+
+## テスト
+
+```bash
+npm test               # サーバーコアAPI（署名・レート制限・SLA・スコア・監査・入金見積もり・保証ロック）
+npm run contracts:test # スマートコントラクト（バッチ清算・手数料・保証プール）
+npm run typecheck -w apps/worker   # Workers版型チェック
+
+# デモデータ（通常はサーバー初回起動時に自動投入。手動で再投入したい場合のみ）
+node scripts/seed-demo.mjs         # 親AI＋子AI×3（85点Verified例・50点例）＋証明書サンプル
+```
