@@ -118,6 +118,33 @@ export default function Dashboard() {
     URL.revokeObjectURL(a.href);
   };
 
+  // Objective, human-readable summary of an evidence package — fully localized.
+  const evSummary = (r: any) => {
+    const c = r?.certificate ?? {};
+    const amt = ((c.amount_micro_usdc ?? 0) / 1e6).toFixed(2);
+    const kinds = new Set((r?.events ?? []).map((e: any) => e.kind));
+    const moved = kinds.has("fund_movement") || !!c.settled_at_utc;
+    const status = String(c.status ?? "");
+    const cap = status ? status[0].toUpperCase() + status.slice(1) : "";
+    const okey = ["Issued", "Completed", "Frozen", "Expired", "Cancelled"].includes(cap)
+      ? `evOutcome${cap}` : "evOutcomeOther";
+    const strict = c.strict_audit ? tk(lang, "evStrictNote") : "";
+    let outcome = tk(lang, okey)
+      .replace("{amt}", amt).replace("{status}", status).replace("{strict}", strict);
+    if (kinds.has("blacklist")) outcome += tk(lang, "evBlacklistNote");
+    if (kinds.has("fund_movement")) outcome += tk(lang, "evFundMoveNote");
+    const integrityOk = r?.chain_integrity?.ok === true;
+    const integrity = (integrityOk ? tk(lang, "evIntegrityOk") : tk(lang, "evIntegrityFail"))
+      .replace("{n}", String(r?.chain_integrity?.checked ?? "?"));
+    const pkey = ["Issued", "Completed", "Frozen", "Expired", "Cancelled"].includes(cap)
+      ? `evProtection${cap}` : "evProtectionOther";
+    return {
+      outcome, amt, integrity, integrityOk, moved,
+      protection: tk(lang, pkey),
+      traceId: r?.trace_id, reportHash: r?.report_hash, events: (r?.events ?? []).length,
+    };
+  };
+
   const saveToken = () => { localStorage.setItem("veritas_token", token); refresh(); };
 
   const toggleGuarantee = async () => {
@@ -251,15 +278,46 @@ export default function Dashboard() {
           </tbody>
         </table>
       )}
-      {evReport && (
-        <div className="card">
-          <b>{t("traceTitle")} — <span className="mono">{evReport.id}</span></b>{" "}
-          <button className="secondary" onClick={() => downloadJson(evReport.id)}>{t("downloadJson")}</button>
-          <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, marginTop: 8, maxHeight: 340, overflow: "auto" }}>
+      {evReport && (() => {
+        const s = evSummary(evReport.data);
+        return (
+          <div className="card">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <b>{t("traceTitle")} — <span className="mono">{evReport.id}</span></b>
+              <span>
+                <button className="secondary" onClick={() => downloadJson(evReport.id)}>{t("downloadJson")}</button>
+              </span>
+            </div>
+
+            {/* Objective summary panel — fully localized (9 languages) */}
+            <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
+              <div style={{ padding: "10px 12px", borderRadius: 8, background: "rgba(16,185,129,0.08)", border: "1px solid rgba(16,185,129,0.25)" }}>
+                <div style={{ fontSize: 11, letterSpacing: 1, color: "#6ee7b7", textTransform: "uppercase", marginBottom: 4 }}>{t("evWhat")}</div>
+                <div style={{ fontSize: 14, lineHeight: 1.6 }}>{s.outcome}</div>
+              </div>
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
+                <div><span style={{ color: "#64748b" }}>{t("evAmt")}: </span><b>{s.amt} USDC</b> · {s.moved ? t("evSettled") : t("evNotMoved")}</div>
+                <div><span style={{ color: "#64748b" }}>{t("evProtection")}: </span><b>{s.protection}</b></div>
+                <div><span style={{ color: "#64748b" }}>{t("evEvents")}: </span><b>{s.events}</b></div>
+                <div><span style={{ color: "#64748b" }}>trace_id: </span><span className="mono">{s.traceId}</span></div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: 8, background: s.integrityOk ? "rgba(16,185,129,0.08)" : "rgba(239,68,68,0.10)", border: `1px solid ${s.integrityOk ? "rgba(16,185,129,0.35)" : "rgba(239,68,68,0.4)"}` }}>
+                <div style={{ fontSize: 11, letterSpacing: 1, textTransform: "uppercase", marginBottom: 4, color: s.integrityOk ? "#6ee7b7" : "#fca5a5" }}>{t("evIntegrityLabel")}</div>
+                <div style={{ fontSize: 13 }}>{s.integrity}</div>
+                <div style={{ fontSize: 11, color: "#64748b", marginTop: 6, wordBreak: "break-all" }}>report_hash: <span className="mono">{s.reportHash}</span></div>
+              </div>
+            </div>
+
+            {/* Raw evidence package — collapsed by default */}
+            <details style={{ marginTop: 12 }}>
+              <summary style={{ cursor: "pointer", fontSize: 13, color: "#93c5fd" }}>{t("evRawJson")}</summary>
+              <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, marginTop: 8, maxHeight: 340, overflow: "auto" }}>
 {JSON.stringify(evReport.data, null, 2)}
+              </div>
+            </details>
           </div>
-        </div>
-      )}
+        );
+      })()}
       <table>
         <thead><tr><th>{t("thId")}</th><th>{t("thAgent")}</th><th>{t("thAmount")}</th><th>{t("thJobType")}</th><th>{t("thSla")}</th><th>{t("thCertStatus")}</th><th>{t("thActions")}</th></tr></thead>
         <tbody>
