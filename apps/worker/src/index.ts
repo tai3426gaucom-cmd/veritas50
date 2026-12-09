@@ -14,6 +14,7 @@ export interface Env {
   DB: D1Database;
   PARENT_TOKEN?: string;
   MASTER_TOKEN?: string;
+  ASSETS?: Fetcher;
 }
 
 interface AgentRow {
@@ -1049,5 +1050,15 @@ app.post("/v1/master/seed-demo", async (c) => {
 });
 
 app.get("/health", (c) => c.json({ ok: true, service: "veritas50-api", runtime: "cloudflare-workers" }));
+
+// Everything that is not an API route falls through to the static console
+// (Next.js export served via Workers Static Assets).
+app.all("*", (c) => {
+  if (c.req.path.startsWith("/v1") || c.req.path === "/health") {
+    return c.json({ error: "not found" }, 404);
+  }
+  if (!c.env.ASSETS) return c.json({ error: "not found" }, 404);
+  return c.env.ASSETS.fetch(c.req.raw);
+});
 
 export default app;

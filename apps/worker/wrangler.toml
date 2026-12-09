@@ -2,6 +2,21 @@ name = "veritas50-api"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+# Custom domains (zone veritas50.dev is on Cloudflare).
+routes = [
+  { pattern = "veritas50.dev", custom_domain = true },
+  { pattern = "www.veritas50.dev", custom_domain = true },
+  { pattern = "api.veritas50.dev", custom_domain = true },
+]
+
+# Static console (Next.js export) served by the same Worker on the apex domain.
+# Rebuild first:  NEXT_PUBLIC_API_URL=https://api.veritas50.dev npm run build -w apps/web
+[assets]
+directory = "../web/out"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
 
 # Local dev: `npm run dev:migrate` then `npm run dev`
 # Remote: create DB with `npm run db:create -w apps/worker`, paste the
