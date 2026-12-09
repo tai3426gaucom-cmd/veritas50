@@ -70,7 +70,9 @@ export default function Dashboard() {
         get("/v1/parent/certificates"), get("/v1/parent/audit/logs"),
         get("/v1/parent/audit/verify"), get("/v1/parent/feature-flags"),
       ]);
-      setAgents(a); setAlerts(al); setCerts(c); setLogs(l); setChain(v); setFlags(f);
+      const arr = (x: any) => (Array.isArray(x) ? x : []);
+      setAgents(arr(a)); setAlerts(arr(al)); setCerts(arr(c)); setLogs(arr(l));
+      setChain(v && typeof v === "object" ? v : null); setFlags(f && typeof f === "object" ? f : null);
     } catch (e) { setMsg(t("apiConnErr") + ": " + String(e)); }
   }, [get]); // eslint-disable-line react-hooks/exhaustive-deps
 

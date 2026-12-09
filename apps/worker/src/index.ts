@@ -917,9 +917,9 @@ app.get("/v1/parent/traces", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT DISTINCT c.* FROM certificates c
      LEFT JOIN audit_logs l ON l.ref_id = c.id AND l.kind = 'issue'
-     WHERE c.id = ? OR c.trace_id = ? OR c.agent_id = ? OR l.payload LIKE ?
+     WHERE c.id LIKE ? OR c.trace_id LIKE ? OR c.agent_id LIKE ? OR l.payload LIKE ?
      ORDER BY c.created_at DESC LIMIT 50`
-  ).bind(q, q, q, `%${payeeMasked}%`).all<CertRow>();
+  ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${payeeMasked}%`).all<CertRow>();
   return c.json(results.map((c) => ({
     certificate_id: c.id, trace_id: c.trace_id, agent_id: c.agent_id,
     status: c.status, amount_micro_usdc: c.amount_micro_usdc,
