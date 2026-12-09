@@ -156,6 +156,8 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 
 `VeritasEscrow.sol`: 監査クリア済み証明書の登録 → USDCバッチ一括清算。**Base / Base Sepolia ネットワーク設定済み**（chainId 8453 / 84532、BaseScan検証設定含む）。Base公式USDCを想定（Base: `0x8335...2913` / Base Sepolia: `0x036C...CF7e`、6 decimals = micro-USDC単位と一致）。異常証明書には30〜50%（3000–5000bps）の特別監査手数料を徴収し保証プールへ積立、`payoutFromPool` で認定損失を補填。`scripts/deploy.ts` でデプロイ可能。`MockUSDC` と5つのテストを同梱。
 
+**🧪 Base Sepolia デプロイ済み**: [`0xBF213D428b18B61CE970771959B6DA64b08E85A6`](https://sepolia.basescan.org/address/0xBF213D428b18B61CE970771959B6DA64b08E85A6)（deployer: `0x676594D2eAabA6CdB16A1567a898903b564eb72C`、テスト専用・公開アドレス。USDC=`0x036CbD...CF7e`）
+
 ### Step 4: 親AI管理画面（`apps/web`, Next.js 15）
 
 `http://localhost:3000` のダッシュボード: エージェント一覧（スコア・区分バッジ・違反数・状態）、支払上限＆ホワイトリスト設定、アラート確認・既読、フリーズ証明書の承認/却下、証明書一覧、改ざん不可監査ログ閲覧、ハッシュチェーン検証、監査手動実行、**手数料ルール表示（決済1.5%＋API従量課金）と評価パネルの利用明細**。10秒ごと自動更新。`output: "export"` で `out/` に静的エクスポート → **Cloudflare Pages 配信可能**。
