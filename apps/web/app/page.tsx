@@ -19,7 +19,7 @@ interface Log { seq: number; agent_id: string; kind: string; hash: string; creat
 
 export default function Dashboard() {
   const [lang, setLang] = useState<Lang>(DEFAULT_LANG);
-  const [token, setToken] = useState("dev-parent-token");
+  const [token, setToken] = useState(process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token");
   const [masterToken, setMasterToken] = useState("");
   const [flags, setFlags] = useState<{ guarantee_enabled: boolean; guarantee_label: string } | null>(null);
   const [evalAgent, setEvalAgent] = useState("");
@@ -44,7 +44,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     setLang((localStorage.getItem("veritas_lang") as Lang) ?? DEFAULT_LANG);
-    setToken(localStorage.getItem("veritas_token") ?? "dev-parent-token");
+    setToken(localStorage.getItem("veritas_token") ?? process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token");
     setMasterToken(localStorage.getItem("veritas_master_token") ?? "");
   }, []);
 

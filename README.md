@@ -4,6 +4,15 @@
 
 Veritas50 lets parent AIs delegate paid work to child agents **without ever letting the AI hold funds**. Every request is cryptographically signed, time-locked, rate-limited, SLA-tracked, and hash-chain audited — then settled on-chain in a single batch. An MCP server exposes the whole system to Claude/Cursor, and a Next.js console gives operators full visibility.
 
+## 🌐 Live demo (already deployed)
+
+| Component | URL |
+|---|---|
+| Parent console (9 languages) | https://veritas50-console.pages.dev |
+| Core API (Cloudflare Workers + D1) | https://veritas50-api.tai3426g.workers.dev |
+
+The live deployment is seeded with the same demo dataset (50pt/85pt Verified agents, frozen certificate awaiting approval, alerts, hash-chained audit log). The parent console token is baked into the public build for demo purposes — the **master token stays secret** (it alone can unlock the guarantee flag, manage the blacklist, and trigger settlement).
+
 ## ⚡ Quick start (2 commands)
 
 **Prerequisites:** Node.js ≥ 22.5 (uses the built-in `node:sqlite`). No API keys, wallet, or external services needed for the demo.
@@ -151,13 +160,15 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 
 `http://localhost:3000` のダッシュボード: エージェント一覧（スコア・区分バッジ・違反数・状態）、支払上限＆ホワイトリスト設定、アラート確認・既読、フリーズ証明書の承認/却下、証明書一覧、改ざん不可監査ログ閲覧、ハッシュチェーン検証、監査手動実行、**手数料ルール表示（決済1.5%＋API従量課金）と評価パネルの利用明細**。10秒ごと自動更新。`output: "export"` で `out/` に静的エクスポート → **Cloudflare Pages 配信可能**。
 
-### Cloudflare デプロイ構成（`apps/worker`）
+### Cloudflare デプロイ構成（`apps/worker` → 実デプロイ済み）
 
-- `wrangler.toml`: Workers + D1 バインディング（`DB`）、`PARENT_TOKEN` は `[vars]` またはシークレットで設定。
-- `migrations/0001_init.sql`: D1用スキーマ（Node版と同一テーブル構成）。
+- **本番API**: `https://veritas50-api.tai3426g.workers.dev`（Worker `veritas50-api` + D1 `veritas50-db`）
+- **本番コンソール**: `https://veritas50-console.pages.dev`（`NEXT_PUBLIC_API_URL` / `NEXT_PUBLIC_PARENT_TOKEN` をビルド時に埋め込み）
+- `wrangler.toml`: Workers + D1 バインディング（`DB`）。`PARENT_TOKEN` / `MASTER_TOKEN` は **`wrangler secret put` でシークレット管理**（varsには置かない）。
+- `migrations/0001〜0004`: D1スキーマ。`npm run db:migrate:remote -w apps/worker` で適用。
 - `wrangler dev` でローカル実行（miniflare内蔵D1）。SLA sweeper は `setInterval` が使えないため各リクエスト時に lazy sweep。
+- **リモートへのデモデータ投入**: `POST /v1/master/seed-demo`（master token必須・agentsが空の時のみ投入。ハッシュチェーン整合性を保ったまま監査ログも生成）。
 - フロントエンドは API を `NEXT_PUBLIC_API_URL` で向き先切替（既定 `http://localhost:8787`）。
-- ※ Workers版はデモデータの自動投入対象外（Express版のみ）。
 
 ## API 概要
 

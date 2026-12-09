@@ -927,6 +927,127 @@ app.get("/v1/parent/traces", async (c) => {
   })));
 });
 
+// ---------- demo seed (master token; no-op once agents exist) ----------
+
+async function seedDemoIfEmpty(db: D1Database): Promise<boolean> {
+  const cnt = await db.prepare("SELECT COUNT(*) c FROM agents").first<{ c: number }>();
+  if ((cnt?.c ?? 0) > 0) return false;
+
+  const t = nowSec();
+  const DAY = 86_400;
+  const insAgent = db.prepare(
+    "INSERT INTO agents (id, parent_id, name, hmac_secret, score, violations, status, created_at) VALUES (?, ?, ?, ?, ?, 0, 'active', ?)"
+  );
+  const insCert = db.prepare(
+    `INSERT INTO certificates
+     (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
+      sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
+      payment_fee_micro_usdc, strict_audit, trace_id, created_at, completed_at, settled_at)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`
+  );
+  const insAlert = db.prepare(
+    "INSERT INTO alerts (agent_id, parent_id, kind, message, read, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+  );
+
+  const parentId = newId("agt");
+  await insAgent.bind(parentId, null, "demo-parent", randomSecret(), 50, t - 3 * DAY).run();
+  await appendLog(db, { agentId: parentId, kind: "register", payload: { name: "demo-parent" } });
+
+  const mkChild = async (name: string, score: number, history: Array<{ score: number; delta: number; reason: string }>) => {
+    const id = newId("agt");
+    await insAgent.bind(id, parentId, name, randomSecret(), score, t - 3 * DAY).run();
+    await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name } });
+    for (const h of history) {
+      await appendLog(db, { agentId: id, parentId, kind: "score_change", payload: { score: h.score, delta: h.delta, reason: h.reason } });
+    }
+    return id;
+  };
+
+  const workerA = await mkChild("demo-worker-a (85pt Verified)", 85, [
+    { score: 60, delta: 10, reason: "正常完了・時間差監査パス（累積）" },
+    { score: 72, delta: 12, reason: "正常完了・時間差監査パス（累積）" },
+    { score: 85, delta: 13, reason: "Veritas Verified（85点）へ昇格" },
+  ]);
+  const workerB = await mkChild("demo-worker-b (50pt)", 50, []);
+  const auditor = await mkChild("demo-auditor", 50, []);
+
+  await db.prepare(
+    `INSERT INTO agent_policies (agent_id, spending_limit_micro, whitelist_only, updated_at)
+     VALUES (?, ?, 0, ?)`
+  ).bind(workerB, 500_000, t - 2 * DAY).run();
+  await appendLog(db, { agentId: workerB, parentId, kind: "policy", payload: { spending_limit_micro: 500_000, whitelist_only: false } });
+
+  const mkCert = async (
+    agentId: string,
+    opts: { amount: number; job: string; status: string; createdAt: number; completedAt?: number | null; settledAt?: number | null; deadline?: number | null; scoreAtIssue?: number }
+  ) => {
+    const id = newId("cert");
+    const traceId = newId("trc");
+    const instructionHash = await sha256Hex(`demo-instruction|${agentId}|${opts.createdAt}`);
+    const payloadHash = await sha256Hex(JSON.stringify({ demo: true, cert: id }));
+    await insCert.bind(
+      id, agentId, parentId, opts.amount, opts.job, opts.status,
+      opts.deadline === undefined ? slaDeadline(opts.job as any, opts.createdAt) : opts.deadline,
+      instructionHash, payloadHash, opts.scoreAtIssue ?? 50,
+      paymentFeeMicro(opts.amount), traceId, opts.createdAt, opts.completedAt ?? null, opts.settledAt ?? null
+    ).run();
+    return { id, instructionHash, traceId };
+  };
+
+  const c1 = await mkCert(workerA, { amount: 2_500_000, job: "medium", status: "completed", createdAt: t - 2 * DAY, completedAt: t - 2 * DAY + 700, settledAt: t - 2 * DAY + 800, scoreAtIssue: 72 });
+  await appendLog(db, { agentId: workerA, parentId, kind: "issue", refId: c1.id,
+    payload: { amount_micro_usdc: 2_500_000, job_type: "medium", payee: "0x1234...abcd", memo_hash: null, instruction_hash: c1.instructionHash, trace_id: c1.traceId } });
+  await appendLog(db, { agentId: workerA, parentId, kind: "complete", refId: c1.id,
+    payload: { execution_hash: await sha256Hex(`${c1.instructionHash}|{"delivered":true}`), result_hash: await sha256Hex('{"delivered":true}') } });
+  await appendLog(db, { agentId: workerA, parentId, kind: "score_change", refId: c1.id, payload: { score: 85, delta: 13, reason: "正常完了・時間差監査パス" } });
+  await appendLog(db, { agentId: workerA, parentId, kind: "audit_pass", refId: c1.id, payload: { stage: "settlement" } });
+
+  const c2 = await mkCert(workerA, { amount: 1_200_000, job: "light", status: "completed", createdAt: t - 3600, completedAt: t - 3500, scoreAtIssue: 85 });
+  await appendLog(db, { agentId: workerA, parentId, kind: "issue", refId: c2.id,
+    payload: { amount_micro_usdc: 1_200_000, job_type: "light", payee: "vendor-demo", memo_hash: null, instruction_hash: c2.instructionHash, trace_id: c2.traceId } });
+  await appendLog(db, { agentId: workerA, parentId, kind: "complete", refId: c2.id,
+    payload: { execution_hash: await sha256Hex(`${c2.instructionHash}|{"ok":true}`), result_hash: await sha256Hex('{"ok":true}') } });
+
+  const c3 = await mkCert(workerA, { amount: 800_000, job: "medium", status: "issued", createdAt: t - 600, scoreAtIssue: 85 });
+  await appendLog(db, { agentId: workerA, parentId, kind: "issue", refId: c3.id,
+    payload: { amount_micro_usdc: 800_000, job_type: "medium", payee: "vendor-demo-2", memo_hash: null, instruction_hash: c3.instructionHash, trace_id: c3.traceId } });
+
+  const c4 = await mkCert(workerB, { amount: 640_000, job: "light", status: "frozen", createdAt: t - 7200, deadline: null, scoreAtIssue: 50 });
+  await appendLog(db, { agentId: workerB, parentId, kind: "rate_limit_freeze", refId: c4.id,
+    payload: { amount_micro_usdc: 640_000, job_type: "light", payee: "vendor-b", memo_hash: null, instruction_hash: c4.instructionHash, trace_id: c4.traceId } });
+  await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)").bind(`pair:${workerB}:vendor-b`, workerB, t - 7200).run();
+  await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)").bind(`pair:${workerB}:vendor-b`, workerB, t - 7199).run();
+
+  const c5 = await mkCert(workerB, { amount: 300_000, job: "light", status: "expired", createdAt: t - 2 * DAY, completedAt: null, scoreAtIssue: 50 });
+  await appendLog(db, { agentId: workerB, parentId, kind: "issue", refId: c5.id,
+    payload: { amount_micro_usdc: 300_000, job_type: "light", payee: "vendor-b", memo_hash: null, instruction_hash: c5.instructionHash, trace_id: c5.traceId } });
+  await appendLog(db, { agentId: workerB, parentId, kind: "expire", refId: c5.id, payload: { sla_deadline: t - 2 * DAY + 210 } });
+
+  await insAlert.bind(workerB, parentId, "rate_limit",
+    `同一取引相手への高頻度アクセスを検知し証明書 ${c4.id} をフリーズしました（要検査）`, 0, t - 7200).run();
+  await insAlert.bind(workerB, parentId, "sla_expired",
+    `証明書 ${c5.id} が納期タイムアウトで自動無効化されました`, 0, t - 2 * DAY + 300).run();
+  await insAlert.bind(workerA, parentId, "score_drop",
+    `スコア変動通知：worker-a が Veritas Verified（85点）に到達しました`, 1, t - DAY).run();
+
+  const month = currentMonth(t);
+  const insUsage = db.prepare(
+    "INSERT INTO api_usage (agent_id, month, calls) VALUES (?, ?, ?) ON CONFLICT(agent_id, month) DO UPDATE SET calls = excluded.calls"
+  );
+  await insUsage.bind(workerA, month, 342).run();
+  await insUsage.bind(workerB, month, 1_214).run();
+  await insUsage.bind(auditor, month, 87).run();
+
+  await db.prepare("INSERT OR IGNORE INTO system_flags (key, enabled, updated_at) VALUES ('guarantee_enabled', 0, ?)").bind(t).run();
+  return true;
+}
+
+app.post("/v1/master/seed-demo", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "invalid master token" }, 401);
+  const seeded = await seedDemoIfEmpty(c.env.DB);
+  return c.json({ ok: true, seeded });
+});
+
 app.get("/health", (c) => c.json({ ok: true, service: "veritas50-api", runtime: "cloudflare-workers" }));
 
 export default app;

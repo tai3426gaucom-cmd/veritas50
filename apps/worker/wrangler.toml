@@ -10,9 +10,6 @@ compatibility_flags = ["nodejs_compat"]
 [[d1_databases]]
 binding = "DB"
 database_name = "veritas50-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "d946c563-a4c9-4aca-9b60-8a856722adcc"
 migrations_dir = "migrations"
 
-[vars]
-PARENT_TOKEN = "dev-parent-token"
-MASTER_TOKEN = "dev-master-token"
