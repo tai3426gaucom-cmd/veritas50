@@ -526,7 +526,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       sla_deadline: deadline, expires_at: deadline,
       amount_micro_usdc, job_type, score_at_issue: agent.score,
       payment_fee_micro_usdc: feeMicro,
-      platform_fee_bps: 150,
+      platform_fee_bps: 80,
       trace_id: traceId,
       strict_audit: strictAudit,
     });

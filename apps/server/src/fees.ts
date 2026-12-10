@@ -10,7 +10,7 @@
 //    agent request EXCEPT payment issuance). First 1,000 calls/month free;
 //    excess is aggregated and billed at batch settlement.
 
-export const PAYMENT_FEE_BPS = 150;          // 1.5%
+export const PAYMENT_FEE_BPS = 80;          // 0.8%
 export const MICRO_USAGE_FEE_MICRO_USDC = 1000; // 0.001 USDC per call
 export const FREE_TIER_MONTHLY_CALLS = 1000;
 
