@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   Home, Users, ArrowLeftRight, ShieldCheck, Settings as SettingsIcon,
   Copy, Check, ShieldAlert, Sun, Moon,
@@ -124,6 +124,9 @@ export default function Dashboard() {
   const [regEndpoint, setRegEndpoint] = useState("");
   const [regWallet, setRegWallet] = useState("");
   const [regDone, setRegDone] = useState(false);
+  const [tour, setTour] = useState(false);
+  const [tourSub, setTourSub] = useState("");
+  const tourTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
   const [copiedKey, setCopiedKey] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
 
@@ -256,6 +259,31 @@ export default function Dashboard() {
     setMsg(`${t("flagUpdated")}: ${r.status}`);
     refresh();
   };
+
+  const TOUR_SUBS = [
+    "1. Veritas50: Non-Custodial Payment & Trust Layer for AI Agents on Base",
+    "2. Verified Agents earn on-chain reputation toward the 85+ Trust Badge",
+    "3. Real-time Firewall blocks prompt injections & delays with tamper-evident logs",
+    "4. 30-second integration via MCP, SDK, or Coinbase AgentKit plugins",
+  ];
+  const TOUR_TABS = ["mcp", "sdk", "plugin", "register"] as const;
+
+  const startTour = () => {
+    tourTimers.current.forEach(clearTimeout);
+    tourTimers.current = [];
+    const later = (ms: number, fn: () => void) => tourTimers.current.push(setTimeout(fn, ms));
+    changeLang("en");
+    setTheme("dark"); localStorage.setItem("veritas_theme", "dark");
+    setShowConnect(false); setCiTab("mcp"); setTab("home"); setEvReport(null); setTraceResults(null);
+    setTour(true); setTourSub(TOUR_SUBS[0]);
+    later(15000, () => { setTab("agents"); setTourSub(TOUR_SUBS[1]); });
+    later(30000, () => { setTab("security"); setTourSub(TOUR_SUBS[2]); });
+    later(45000, () => { setShowConnect(true); setCiTab("mcp"); setTourSub(TOUR_SUBS[3]); });
+    TOUR_TABS.forEach((tb, i) => later(48000 + i * 3000, () => setCiTab(tb)));
+    later(60000, () => { setShowConnect(false); setTourSub(""); setTour(false); });
+  };
+
+  useEffect(() => () => tourTimers.current.forEach(clearTimeout), []);
 
   const registerAgent = async () => {
     if (!regName.trim()) { setMsg(t("regNamePh")); return; }
@@ -752,6 +780,11 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
       </main>
 
       <nav className="tabbar">{TABS.map(navBtn)}</nav>
+
+      {tourSub && <div className="tour-caption">{tourSub}</div>}
+      {!tour && (
+        <button className="tour-btn" onClick={startTour}>▶ {t("tourBtn")}</button>
+      )}
 
       {showConnect && (
         <div className="modal-overlay" onClick={() => setShowConnect(false)}>
