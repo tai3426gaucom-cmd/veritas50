@@ -36,6 +36,51 @@ const fmtUsdc = (micro: number) =>
   `$${(micro / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })} USDC`;
 
 // Japanese fragments inside audit detail -> English when UI language is English
+// Lightweight SVG area/line chart (no external deps)
+const AreaChart = ({ idp, series, h = 96, fmt }: {
+  idp: string;
+  series: { data: number[]; color: string; fill: string }[];
+  h?: number; fmt?: (v: number) => string;
+}) => {
+  const W = 600, H = h, pad = 8;
+  const max = Math.max(1, ...series.flatMap(s => s.data));
+  const n = Math.max(2, ...series.map(s => s.data.length));
+  const x = (i: number) => pad + (i / (n - 1)) * (W - 2 * pad);
+  const y = (v: number) => H - pad - (v / max) * (H - 2 * pad);
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ width: "100%", height: h, display: "block" }}>
+        <defs>
+          {series.map((s, i) => (
+            <linearGradient key={i} id={`${idp}-g${i}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={s.color} stopOpacity="0.35" />
+              <stop offset="100%" stopColor={s.color} stopOpacity="0" />
+            </linearGradient>
+          ))}
+        </defs>
+        {[0.25, 0.5, 0.75].map(g => (
+          <line key={g} x1={pad} x2={W - pad} y1={H * g} y2={H * g} stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
+        ))}
+        {series.map((s, i) => {
+          const pts = s.data.map((v, j) => `${x(j).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+          const area = `${pad},${H - pad} ${pts} ${x(s.data.length - 1).toFixed(1)},${H - pad}`;
+          return (
+            <g key={i}>
+              <polygon points={area} fill={`url(#${idp}-g${i})`} />
+              <polyline points={pts} fill="none" stroke={s.color} strokeWidth="2"
+                vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+            </g>
+          );
+        })}
+      </svg>
+      <div className="chart-axis muted">
+        <span>{fmt ? fmt(0) : "0"}</span>
+        <span>{fmt ? fmt(max) : max}</span>
+      </div>
+    </div>
+  );
+};
+
 const JA2EN: [RegExp, string][] = [
   [/証明書/g, "certificate"], [/エージェント/g, "agent"], [/決済/g, "payment"],
   [/承認/g, "approved"], [/却下/g, "rejected"], [/凍結/g, "frozen"],
@@ -215,6 +260,18 @@ export default function Dashboard() {
   const verifiedAgents = agents.filter(a => a.score >= 85).length;
   const queue = certs.filter(c => c.status === "frozen" || c.status === "issued");
   const scoreColor = (s: number) => (s >= 85 ? "var(--emerald)" : s >= 50 ? "var(--amber)" : "var(--red)");
+
+  // ---- Home charts: cumulative settled USDC + verified/blocked counts over certificate history ----
+  const sortedCerts = [...certs].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+  let cumUsd = 0, cumGood = 0, cumBad = 0;
+  const settledData: number[] = [], goodData: number[] = [], badData: number[] = [];
+  for (const c of sortedCerts) {
+    const ok = ["issued", "completed", "settled"].includes(c.status);
+    if (ok) { cumUsd += c.amount_micro_usdc; cumGood += 1; }
+    if (c.status === "frozen") cumBad += 1;
+    settledData.push(cumUsd / 1e6); goodData.push(cumGood); badData.push(cumBad);
+  }
+  const usdFmt = (v: number) => `$${v >= 1000 ? v.toLocaleString("en-US", { maximumFractionDigits: 0 }) : v.toFixed(2)}`;
   const ScoreBar = ({ score }: { score: number }) => (
     <div className="scorebar"><div className="scorebar-fill" style={{ width: `${Math.min(100, Math.max(0, score))}%`, background: scoreColor(score) }} /></div>
   );
@@ -249,6 +306,12 @@ export default function Dashboard() {
       </aside>
 
       <main className="content">
+        <div className="topbar">
+          <span className="topbar-title">{t(TABS.find(n => n.id === tab)?.key ?? "tabHome")}</span>
+          <select value={lang} onChange={e => changeLang(e.target.value as Lang)} aria-label="Language">
+            {LANGS.map(l => <option key={l.code} value={l.code}>{l.label}</option>)}
+          </select>
+        </div>
         {msg && <div className="card muted">{msg}</div>}
 
         {/* ============ HOME ============ */}
@@ -277,6 +340,26 @@ export default function Dashboard() {
               <div className="kpi"><div className="kpi-label">{t("kpiSettled")}</div><div className="kpi-value">{fmtUsdc(totalSettled)}</div></div>
               <div className="kpi"><div className="kpi-label">{t("kpiBlocked")}</div><div className="kpi-value">{blockedAnomalies}</div></div>
               <div className="kpi"><div className="kpi-label">{t("kpiVerified")}</div><div className="kpi-value">{verifiedAgents}<span className="kpi-sub"> / {agents.length}</span></div></div>
+            </div>
+
+            <div className="chart-grid">
+              <div className="card chart-card">
+                <div className="chart-title">{t("chartSettled")}</div>
+                <AreaChart idp="ch1" h={110} fmt={usdFmt}
+                  series={[{ data: settledData, color: "#8b5cf6", fill: "#8b5cf6" }]} />
+              </div>
+              <div className="card chart-card">
+                <div className="chart-title">{t("chartBlocked")}</div>
+                <AreaChart idp="ch2" h={110}
+                  series={[
+                    { data: goodData, color: "#10b981", fill: "#10b981" },
+                    { data: badData, color: "#ef4444", fill: "#ef4444" },
+                  ]} />
+                <div className="chart-legend">
+                  <span><i style={{ background: "#10b981" }} />{t("chartGood")}</span>
+                  <span><i style={{ background: "#ef4444" }} />{t("chartBad")}</span>
+                </div>
+              </div>
             </div>
 
             <div className="card">
