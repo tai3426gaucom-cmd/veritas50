@@ -299,7 +299,7 @@ test("parent policies: spending limit and whitelist_only enforced", async () => 
   assert.equal(r.status, 403); // whitelist_only but score 50 < 85
 });
 
-test("standalone API usage fee: monthly free tier, then 0.001 USDC/call; payment issuance carries 1.5% fee", async () => {
+test("standalone API usage fee: monthly free tier, then 0.001 USDC/call; payment issuance carries 0.8% fee", async () => {
   const db2 = openDb(":memory:");
   const app2 = createApp(db2, { now, parentToken: "dev-parent-token", freeTierCalls: 3 });
   const srv2 = app2.listen(0);
@@ -338,7 +338,7 @@ test("standalone API usage fee: monthly free tier, then 0.001 USDC/call; payment
       method: "POST", headers: sign("POST", "/v1/payments/request", pbody), body: pbody,
     });
     assert.equal(pr.status, 201);
-    assert.equal((await pr.json()).payment_fee_micro_usdc, 15_000); // 1.5% of 1 USDC
+    assert.equal((await pr.json()).payment_fee_micro_usdc, 8_000); // 0.8% of 1 USDC
 
     const us2 = await get("/v1/agents/me/usage");
     assert.equal(us2.calls, 7); // payment request added 0; this GET added 1
