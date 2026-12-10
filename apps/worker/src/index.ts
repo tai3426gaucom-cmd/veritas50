@@ -396,7 +396,7 @@ app.get("/v1/agents/:id/score", async (c) => {
 
 app.post("/v1/agents/register", async (c) => {
   const db = c.env.DB;
-  const { name, parent_agent_id } = await c.req.json().catch(() => ({}));
+  const { name, parent_agent_id, endpoint, wallet_address } = await c.req.json().catch(() => ({}));
   if (!name || typeof name !== "string") return c.json({ error: "name required" }, 400);
   let parentId: string | null = null;
   if (parent_agent_id) {
@@ -408,7 +408,7 @@ app.post("/v1/agents/register", async (c) => {
   const secret = randomSecret();
   await db.prepare("INSERT INTO agents (id, parent_id, name, hmac_secret, score, created_at) VALUES (?, ?, ?, ?, 50, ?)")
     .bind(id, parentId, name, secret, nowSec()).run();
-  await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name } });
+  await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
   return c.json({ agent_id: id, hmac_secret: secret, score: 50, tier: tierOf(50) }, 201);
 });
 

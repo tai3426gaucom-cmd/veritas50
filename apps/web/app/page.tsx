@@ -119,7 +119,11 @@ export default function Dashboard() {
   const [traceResults, setTraceResults] = useState<any[] | null>(null);
   const [copied, setCopied] = useState(false);
   const [showConnect, setShowConnect] = useState(false);
-  const [ciTab, setCiTab] = useState<"mcp" | "sdk" | "plugin">("mcp");
+  const [ciTab, setCiTab] = useState<"mcp" | "sdk" | "plugin" | "register">("mcp");
+  const [regName, setRegName] = useState("");
+  const [regEndpoint, setRegEndpoint] = useState("");
+  const [regWallet, setRegWallet] = useState("");
+  const [regDone, setRegDone] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
 
@@ -251,6 +255,23 @@ export default function Dashboard() {
     });
     setMsg(`${t("flagUpdated")}: ${r.status}`);
     refresh();
+  };
+
+  const registerAgent = async () => {
+    if (!regName.trim()) { setMsg(t("regNamePh")); return; }
+    const r = await fetch(`${API}/v1/agents/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: regName.trim(), endpoint: regEndpoint.trim() || null, wallet_address: regWallet.trim() || null }),
+    });
+    if (r.ok) {
+      setRegDone(true);
+      setRegName(""); setRegEndpoint(""); setRegWallet("");
+      setTimeout(() => setRegDone(false), 4000);
+      refresh();
+    } else {
+      setMsg(`register failed: ${r.status}`);
+    }
   };
 
   const copyIt = async (text: string, key: string) => {
@@ -777,6 +798,7 @@ runtime.registerPlugin(veritas50Plugin({
               <button className={ciTab === "mcp" ? "active" : ""} onClick={() => setCiTab("mcp")}>{t("ciTabMcp")}</button>
               <button className={ciTab === "sdk" ? "active" : ""} onClick={() => setCiTab("sdk")}>{t("ciTabSdk")}</button>
               <button className={ciTab === "plugin" ? "active" : ""} onClick={() => setCiTab("plugin")}>{t("ciTabPlugin")}</button>
+              <button className={ciTab === "register" ? "active" : ""} onClick={() => setCiTab("register")}>{t("ciTabRegister")}</button>
             </div>
             <div className="modal-body">
               {ciTab === "mcp" ? (
@@ -822,7 +844,7 @@ runtime.registerPlugin(veritas50Plugin({
                     </div>
                   </div>
                 </>
-              ) : (
+              ) : ciTab === "plugin" ? (
                 <>
                   <div className="muted" style={{ marginBottom: 10 }}>{t("ciPluginNote")}</div>
                   <div className="ci-block">
@@ -835,6 +857,18 @@ runtime.registerPlugin(veritas50Plugin({
                     </div>
                   </div>
                 </>
+              ) : null}
+              {ciTab === "register" && (
+                <div className="ci-block" style={{ display: "grid", gap: 10 }}>
+                  <div className="muted">{t("ciRegisterNote")}</div>
+                  <input value={regName} onChange={e => setRegName(e.target.value)} placeholder={t("regNamePh")} />
+                  <input value={regEndpoint} onChange={e => setRegEndpoint(e.target.value)} placeholder={t("regEndpointPh")} />
+                  <input value={regWallet} onChange={e => setRegWallet(e.target.value)} placeholder={t("regWalletPh")} />
+                  <div className="row" style={{ marginTop: 4 }}>
+                    <button onClick={registerAgent}>{t("regConnectBtn")}</button>
+                    {regDone && <span className="badge b-verified">{t("regConnected")}</span>}
+                  </div>
+                </div>
               )}
             </div>
           </div>

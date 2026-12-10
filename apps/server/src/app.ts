@@ -269,7 +269,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   // ---------- agent self-service (signed) ----------
 
   app.post("/v1/agents/register", (req, res) => {
-    const { name, parent_agent_id } = req.body ?? {};
+    const { name, parent_agent_id, endpoint, wallet_address } = req.body ?? {};
     if (!name || typeof name !== "string") return res.status(400).json({ error: "name required" });
     let parentId: string | null = null;
     if (parent_agent_id) {
@@ -282,7 +282,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     db.prepare(
       "INSERT INTO agents (id, parent_id, name, hmac_secret, score, created_at) VALUES (?, ?, ?, ?, 50, ?)"
     ).run(id, parentId, name, secret, now());
-    appendLog(db, { agentId: id, parentId, kind: "register", payload: { name } });
+    appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
     res.status(201).json({ agent_id: id, hmac_secret: secret, score: 50, tier: tierOf(50) });
   });
 
