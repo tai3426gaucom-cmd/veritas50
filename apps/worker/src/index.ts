@@ -564,9 +564,9 @@ app.post("/v1/payments/request", async (c) => {
   const aiScreen = async () => {
     const ai = c.env.AI;
     if (!ai) return;
-    const M1 = "@cf/meta/llama-3.1-8b-instruct-fp8";
-    const M1_FALLBACK = "@cf/meta/llama-3.1-8b-instruct";
-    const M2 = "@cf/meta/llama-3.1-70b-instruct";
+    const M1 = "@cf/meta/llama-4-scout-17b-16e-instruct";
+    const M1_FALLBACK = "@cf/qwen/qwen3.8-27b";
+    const M2 = "@cf/zai-org/glm-5.3";
     const callModel = async (model: string, content: string) => {
       const out = await ai.run(model, {
         messages: [{ role: "user", content }],
