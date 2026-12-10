@@ -291,44 +291,10 @@ export default function Dashboard() {
       },
     },
   }, null, 2);
-  const cliCmd = `npx -y veritas50-mcp init --token=${token}`;
-  const nodeCode = `// 1) verifyAgent — check credit score
-const api = "${API}";
-const headers = { "content-type": "application/json", "x-veritas-agent-token": "${token}" };
-const agent = await fetch(\`\${api}/v1/agents/me\`, { headers }).then(r => r.json());
-
-// 2) requestPayment — only if score >= 85 (safety lock)
-if (agent.score >= 85) {
-  await fetch(\`\${api}/v1/payments/request\`, {
-    method: "POST", headers,
-    body: JSON.stringify({ amount_micro_usdc: 2500000, currency: "USDC", job_type: "api_call" }),
-  });
-}`;
-  const curlCode = `API="${API}"
-TOKEN="${token}"
-
-# 1) verifyAgent — check credit score
-curl -s "$API/v1/agents/me" -H "x-veritas-agent-token: $TOKEN"
-
-# 2) requestPayment — only if score >= 85 (safety lock)
-curl -s -X POST "$API/v1/payments/request" \\
-  -H "content-type: application/json" \\
-  -H "x-veritas-agent-token: $TOKEN" \\
-  -d '{"amount_micro_usdc":2500000,"currency":"USDC","job_type":"api_call"}'`;
-  const pluginCode = `// Coinbase AgentKit — plug Veritas50 into the agent's wallet stack
-import { veritas50Plugin } from "@veritas50/agentkit-plugin";
-
-const agentKit = new AgentKit({ ... });
-agentKit.use(veritas50Plugin({
-  apiUrl: "${API}",
-  apiKey: "${token}",          // payment guarantee + credit score
-}));
-
-// ElizaOS — same plugin surface
-runtime.registerPlugin(veritas50Plugin({
-  apiUrl: "${API}",
-  apiKey: "${token}",
-}));`;
+  const cliCmd = `npx -y @veritas50/mcp-server init`;
+  const nodeCode = `import { v50 } from '@veritas50/sdk';
+await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
+  const pluginCode = `agentKit.use(veritas50Plugin({ key: '${token}' }));`;
 
   const copyMcp = async () => {
     const cfg = {
@@ -812,15 +778,15 @@ runtime.registerPlugin(veritas50Plugin({
                       </button>
                     </div>
                   </div>
-                  <div className="ci-block">
-                    <div className="ci-label">{t("ciRawJson")}</div>
-                    <div className="code-row">
+                  <details className="ci-json">
+                    <summary>{t("showJson")}</summary>
+                    <div className="code-row" style={{ marginTop: 6 }}>
                       <code className="mono code-block">{mcpJson}</code>
                       <button className="secondary" onClick={() => copyIt(mcpJson, "json")}>
                         {copiedKey === "json" ? t("mcpCopied") : "Copy"}
                       </button>
                     </div>
-                  </div>
+                  </details>
                 </>
               ) : ciTab === "sdk" ? (
                 <>
@@ -831,15 +797,6 @@ runtime.registerPlugin(veritas50Plugin({
                       <code className="mono code-block">{nodeCode}</code>
                       <button className="secondary" onClick={() => copyIt(nodeCode, "node")}>
                         {copiedKey === "node" ? t("mcpCopied") : "Copy"}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="ci-block">
-                    <div className="ci-label">{t("ciRestApi")}</div>
-                    <div className="code-row">
-                      <code className="mono code-block">{curlCode}</code>
-                      <button className="secondary" onClick={() => copyIt(curlCode, "curl")}>
-                        {copiedKey === "curl" ? t("mcpCopied") : "Copy"}
                       </button>
                     </div>
                   </div>
