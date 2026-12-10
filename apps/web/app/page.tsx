@@ -118,6 +118,9 @@ export default function Dashboard() {
   const [traceQ, setTraceQ] = useState("");
   const [traceResults, setTraceResults] = useState<any[] | null>(null);
   const [copied, setCopied] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
+  const [ciTab, setCiTab] = useState<"mcp" | "sdk">("mcp");
+  const [copiedKey, setCopiedKey] = useState("");
 
   const t = (k: string) => tk(lang, k);
 
@@ -236,6 +239,48 @@ export default function Dashboard() {
     refresh();
   };
 
+  const copyIt = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(""), 2000);
+    } catch { setMsg("clipboard unavailable"); }
+  };
+
+  const mcpJson = JSON.stringify({
+    mcpServers: {
+      veritas50: {
+        command: "npx",
+        args: ["-y", "veritas50-mcp"],
+        env: { VERITAS50_API_URL: API, VERITAS50_PARENT_TOKEN: token },
+      },
+    },
+  }, null, 2);
+  const cliCmd = `npx -y @veritas50/mcp-server init --token=${token}`;
+  const nodeCode = `// 1) verifyAgent — check credit score
+const api = "${API}";
+const headers = { "content-type": "application/json", "x-veritas-agent-token": "${token}" };
+const agent = await fetch(\`\${api}/v1/agents/me\`, { headers }).then(r => r.json());
+
+// 2) requestPayment — only if score >= 85 (safety lock)
+if (agent.score >= 85) {
+  await fetch(\`\${api}/v1/payments/request\`, {
+    method: "POST", headers,
+    body: JSON.stringify({ amount_micro_usdc: 2500000, currency: "USDC", job_type: "api_call" }),
+  });
+}`;
+  const curlCode = `API="${API}"
+TOKEN="${token}"
+
+# 1) verifyAgent — check credit score
+curl -s "$API/v1/agents/me" -H "x-veritas-agent-token: $TOKEN"
+
+# 2) requestPayment — only if score >= 85 (safety lock)
+curl -s -X POST "$API/v1/payments/request" \\
+  -H "content-type: application/json" \\
+  -H "x-veritas-agent-token: $TOKEN" \\
+  -d '{"amount_micro_usdc":2500000,"currency":"USDC","job_type":"api_call"}'`;
+
   const copyMcp = async () => {
     const cfg = {
       mcpServers: {
@@ -308,6 +353,7 @@ export default function Dashboard() {
       <main className="content">
         <div className="topbar">
           <span className="topbar-title">{t(TABS.find(n => n.id === tab)?.key ?? "tabHome")}</span>
+          <button className="connect-btn" onClick={() => setShowConnect(true)}>{t("connectIntegrate")}</button>
           <select value={lang} onChange={e => changeLang(e.target.value as Lang)} aria-label="Language">
             {LANGS.map(l => <option key={l.code} value={l.code}>{l.label}</option>)}
           </select>
@@ -683,6 +729,67 @@ export default function Dashboard() {
       </main>
 
       <nav className="tabbar">{TABS.map(navBtn)}</nav>
+
+      {showConnect && (
+        <div className="modal-overlay" onClick={() => setShowConnect(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-head">
+              <b>{t("connectIntegrate")}</b>
+              <button className="secondary" onClick={() => setShowConnect(false)}>✕</button>
+            </div>
+            <div className="modal-tabs">
+              <button className={ciTab === "mcp" ? "active" : ""} onClick={() => setCiTab("mcp")}>{t("ciTabMcp")}</button>
+              <button className={ciTab === "sdk" ? "active" : ""} onClick={() => setCiTab("sdk")}>{t("ciTabSdk")}</button>
+            </div>
+            <div className="modal-body">
+              {ciTab === "mcp" ? (
+                <>
+                  <div className="ci-block">
+                    <div className="ci-label">{t("ciAutoInstall")}</div>
+                    <div className="code-row">
+                      <code className="mono code-block">{cliCmd}</code>
+                      <button className="secondary" onClick={() => copyIt(cliCmd, "cli")}>
+                        {copiedKey === "cli" ? t("mcpCopied") : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="ci-block">
+                    <div className="ci-label">{t("ciRawJson")}</div>
+                    <div className="code-row">
+                      <code className="mono code-block">{mcpJson}</code>
+                      <button className="secondary" onClick={() => copyIt(mcpJson, "json")}>
+                        {copiedKey === "json" ? t("mcpCopied") : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="muted" style={{ marginBottom: 10 }}>{t("ciNote")}</div>
+                  <div className="ci-block">
+                    <div className="ci-label">{t("ciNodeSdk")}</div>
+                    <div className="code-row">
+                      <code className="mono code-block">{nodeCode}</code>
+                      <button className="secondary" onClick={() => copyIt(nodeCode, "node")}>
+                        {copiedKey === "node" ? t("mcpCopied") : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="ci-block">
+                    <div className="ci-label">{t("ciRestApi")}</div>
+                    <div className="code-row">
+                      <code className="mono code-block">{curlCode}</code>
+                      <button className="secondary" onClick={() => copyIt(curlCode, "curl")}>
+                        {copiedKey === "curl" ? t("mcpCopied") : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
