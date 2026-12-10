@@ -8,6 +8,7 @@
     "pages:deploy": "wrangler pages deploy out --project-name=veritas50-console"
   },
   "dependencies": {
+    "lucide-react": "^1.89.0",
     "next": "^15.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

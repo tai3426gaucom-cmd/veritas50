@@ -154,3 +154,80 @@ input::placeholder { color: #5B6B85; }
 .muted { color: var(--text-dim); font-size: 12px; }
 .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12px; color: #B9C6E2; }
 code.mono { background: var(--panel-2); padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border-soft); }
+
+/* ===== Stripe-style cockpit layout ===== */
+:root {
+  --bg: #09090b;
+  --panel: #101013;
+  --panel-2: #18181b;
+  --border: rgba(255,255,255,0.08);
+  --border-soft: rgba(255,255,255,0.06);
+  --text: #e4e4e7;
+  --text-dim: #8b8b93;
+  --emerald: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
+}
+body { background: var(--bg); }
+
+.shell { display: flex; min-height: 100vh; }
+.side { display: none; }
+.content { flex: 1; max-width: 1080px; margin: 0 auto; padding: 24px 20px 110px; width: 100%; }
+
+@media (min-width: 900px) {
+  .side {
+    display: flex; flex-direction: column; width: 220px; flex-shrink: 0;
+    border-right: 1px solid var(--border); padding: 24px 12px; position: sticky; top: 0; height: 100vh;
+  }
+  .side-logo { padding: 0 12px 20px; font-size: 18px; font-weight: 800; }
+  .side-nav { display: flex; flex-direction: column; gap: 4px; }
+  .content { padding: 32px 32px 64px; }
+  .tabbar { display: none; }
+  .agent-cards { display: none; }
+  .desktop-only { display: block; }
+}
+@media (max-width: 899px) {
+  .desktop-only { display: none; }
+  .tabbar {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 50;
+    display: flex; background: rgba(9,9,11,0.92); backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border); padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+  }
+  .nav-btn { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px;
+    background: none; border: 0; box-shadow: none; color: var(--text-dim);
+    font-size: 10px; font-weight: 600; padding: 6px 2px; border-radius: 8px; cursor: pointer; }
+  .nav-btn.active { color: #fff; background: rgba(255,255,255,0.06); }
+  .nav-btn svg { width: 20px; height: 20px; }
+}
+.nav-btn { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px;
+  background: none; border: 0; box-shadow: none; color: var(--text-dim); font-size: 13px; font-weight: 600;
+  cursor: pointer; text-align: left; width: 100%; }
+.nav-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+.nav-btn.active { background: rgba(255,255,255,0.07); color: #fff; }
+
+.home-hero { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+.hero-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.hero-actions button { display: inline-flex; align-items: center; gap: 6px; }
+
+.chain-badge { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.chain-badge.ok { border-color: rgba(16,185,129,0.4); color: #6ee7b7; }
+.chain-badge.bad { border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 16px; }
+.kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
+.kpi-label { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); font-weight: 600; }
+.kpi-value { font-size: 24px; font-weight: 800; margin-top: 8px; color: #fff; }
+.kpi-sub { font-size: 14px; color: var(--text-dim); font-weight: 600; }
+
+.scorebar { height: 4px; border-radius: 999px; background: rgba(255,255,255,0.08); margin-top: 6px; overflow: hidden; min-width: 80px; }
+.scorebar-fill { height: 100%; border-radius: 999px; }
+
+.agent-cards { display: grid; gap: 10px; margin-top: 12px; }
+.agent-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+.agent-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+
+.sub-h { font-size: 12px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.08em; margin: 24px 0 4px; }
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { min-width: 640px; }
+.card { background: var(--panel); border: 1px solid var(--border); }
+th { background: var(--panel-2); }
