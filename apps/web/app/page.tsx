@@ -270,7 +270,7 @@ export default function Dashboard() {
       },
     },
   }, null, 2);
-  const cliCmd = `npx -y @veritas50/mcp-server init --token=${token}`;
+  const cliCmd = `npx -y veritas50-mcp init --token=${token}`;
   const nodeCode = `// 1) verifyAgent — check credit score
 const api = "${API}";
 const headers = { "content-type": "application/json", "x-veritas-agent-token": "${token}" };
@@ -392,12 +392,17 @@ curl -s -X POST "$API/v1/payments/request" \\
               </div>
             </div>
 
-            <div className={`card chain-badge ${chain?.ok ? "ok" : "bad"}`}>
-              <ShieldAlert size={16} />
-              {chain
-                ? (chain.ok ? t("auditOk") : t("chainBroken").replace("{n}", String(chain.brokenAtSeq)))
-                : t("chainOk").replace("{n}", "?")}
-            </div>
+            {(() => {
+              const chainState = chain?.ok === true ? "ok" : (!chain || logs.length === 0 ? "wait" : "bad");
+              return (
+                <div className={`card chain-badge ${chainState}`}>
+                  <ShieldAlert size={16} />
+                  {chainState === "ok" ? t("auditOk")
+                    : chainState === "wait" ? t("chainAwaiting")
+                    : t("chainBroken").replace("{n}", String(chain?.brokenAtSeq))}
+                </div>
+              );
+            })()}
 
             <div className="kpi-grid">
               <div className="kpi"><div className="kpi-label">{t("kpiSettled")}</div><div className="kpi-value">{fmtUsdc(totalSettled)}</div></div>
