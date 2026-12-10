@@ -15,6 +15,7 @@ export interface Env {
   PARENT_TOKEN?: string;
   MASTER_TOKEN?: string;
   ASSETS?: Fetcher;
+  AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
 
 interface AgentRow {
@@ -190,6 +191,21 @@ async function runAudit(db: D1Database) {
   const chain = await verifyChain(db);
   let violations = 0;
   for (const c of pending) {
+    // ---- pre-settlement safety filter: re-check the agent's whole family
+    // (self + parent + siblings) for blacklist / locked status right before
+    // batch settlement. Related blacklisted accounts void all pending certs.
+    const fam = await db.prepare(
+      `SELECT COUNT(*) AS c FROM agents
+       WHERE (score <= 44 OR status = 'locked')
+         AND (id = ? OR id = ? OR parent_id = ?)`
+    ).bind(c.agent_id, c.parent_id ?? "", c.parent_id ?? "").first<{ c: number }>();
+    if ((fam?.c ?? 0) > 0) {
+      violations++;
+      await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(c.id).run();
+      await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "settlement_reject", refId: c.id,
+        payload: { reason: "family_blacklist", trace_id: c.trace_id ?? null } });
+      continue;
+    }
     const logRow = await db.prepare(
       "SELECT * FROM audit_logs WHERE kind = 'complete' AND ref_id = ? ORDER BY seq DESC LIMIT 1"
     ).bind(c.id).first<{ payload: string; payload_hash: string; hash: string }>();
@@ -539,6 +555,54 @@ app.post("/v1/payments/request", async (c) => {
       agentId: agent.id, parentId: agent.parent_id, kind: "strict_audit", refId: certId,
       payload: { count: pairCount, payee: maskPayee(payee), trace_id: traceId },
     });
+  }
+
+  // ---- AI real-time fraud screen (Workers AI, runs after response) ----
+  // Classifies the request metadata for prompt-injection-driven fraudulent
+  // transfers or obvious scam patterns. A "YES" verdict freezes the cert.
+  const aiScreen = async () => {
+    const ai = c.env.AI;
+    if (!ai) return;
+    try {
+      const memoText = typeof memo === "string" ? memo.slice(0, 300) : "";
+      const prompt = [
+        "You are a fraud-detection classifier for an AI-agent payment network on Base.",
+        "Decide whether this payment request shows signs of prompt-injection-driven fraud or an obvious scam.",
+        "Answer with exactly one word: YES (suspicious) or NO (legitimate).",
+        "",
+        `Agent score: ${agent.score}/100`,
+        `Amount: ${(amount_micro_usdc / 1e6).toFixed(2)} USDC`,
+        `Job type: ${job_type}`,
+        `Counterparty: ${maskPayee(payee)}`,
+        `Memo: ${memoText || "(none)"}`,
+      ].join("\n");
+      const out = await ai.run("@cf/meta/llama-3.2-1b-instruct", {
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 8,
+      });
+      const text = String(out?.choices?.[0]?.message?.content ?? out?.response ?? "");
+      if (/^\s*yes\b/i.test(text)) {
+        const frozen = await db.prepare(
+          "UPDATE certificates SET status = 'frozen' WHERE id = ? AND status = 'issued'"
+        ).bind(certId).run();
+        if ((frozen.meta?.changes ?? 0) > 0) {
+          await db.prepare("UPDATE agents SET violations = violations + 1 WHERE id = ?").bind(agent.id).run();
+          await appendLog(db, {
+            agentId: agent.id, parentId: agent.parent_id, kind: "ai_fraud_flag", refId: certId,
+            payload: { trace_id: traceId, verdict: "suspicious", model: "llama-3.2-1b-instruct" },
+          });
+          await alert(db, agent.id, agent.parent_id, "ai_fraud",
+            `Workers AIが証明書 ${certId} を不正送金の疑いと判定し自動フリーズしました`);
+        }
+      }
+    } catch (e) {
+      console.log("ai fraud screen error:", e);
+    }
+  };
+  try {
+    c.executionCtx.waitUntil(aiScreen());
+  } catch {
+    aiScreen().catch(() => {});
   }
 
   if (rateHit) {

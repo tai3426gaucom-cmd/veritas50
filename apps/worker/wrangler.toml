@@ -28,3 +28,7 @@ database_name = "veritas50-db"
 database_id = "d946c563-a4c9-4aca-9b60-8a856722adcc"
 migrations_dir = "migrations"
 
+
+# Workers AI binding for real-time fraud screening
+[ai]
+binding = "AI"
