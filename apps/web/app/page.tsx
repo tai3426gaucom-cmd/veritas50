@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   Home, Users, ArrowLeftRight, ShieldCheck, Settings as SettingsIcon,
-  Copy, Check, ShieldAlert,
+  Copy, Check, ShieldAlert, Sun, Moon,
 } from "lucide-react";
 import {
   LANGS, DEFAULT_LANG, tk, localizeAlert, localizeReason, summarizeLogL,
@@ -121,6 +121,7 @@ export default function Dashboard() {
   const [showConnect, setShowConnect] = useState(false);
   const [ciTab, setCiTab] = useState<"mcp" | "sdk">("mcp");
   const [copiedKey, setCopiedKey] = useState("");
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
 
   const t = (k: string) => tk(lang, k);
 
@@ -128,7 +129,20 @@ export default function Dashboard() {
     setLang((localStorage.getItem("veritas_lang") as Lang) ?? DEFAULT_LANG);
     setToken(localStorage.getItem("veritas_token") ?? process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token");
     setMasterToken(localStorage.getItem("veritas_master_token") ?? "");
+    setTheme((localStorage.getItem("veritas_theme") as "dark" | "light") ?? "dark");
   }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme(th => {
+      const next = th === "dark" ? "light" : "dark";
+      localStorage.setItem("veritas_theme", next);
+      return next;
+    });
+  };
 
   const changeLang = (l: Lang) => {
     setLang(l);
@@ -354,6 +368,9 @@ curl -s -X POST "$API/v1/payments/request" \\
         <div className="topbar">
           <span className="topbar-title">{t(TABS.find(n => n.id === tab)?.key ?? "tabHome")}</span>
           <button className="connect-btn" onClick={() => setShowConnect(true)}>{t("connectIntegrate")}</button>
+          <button className="theme-btn secondary" onClick={toggleTheme} aria-label="Toggle theme">
+            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
           <select value={lang} onChange={e => changeLang(e.target.value as Lang)} aria-label="Language">
             {LANGS.map(l => <option key={l.code} value={l.code}>{l.label}</option>)}
           </select>

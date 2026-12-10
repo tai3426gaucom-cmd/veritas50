@@ -267,3 +267,51 @@ th { background: var(--panel-2); }
 .code-row { display: flex; gap: 8px; align-items: flex-start; }
 .code-block { flex: 1; display: block; white-space: pre-wrap; word-break: break-all; background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; font-size: 11px; line-height: 1.5; max-height: 220px; overflow: auto; }
 .code-row button { flex-shrink: 0; white-space: nowrap; }
+
+/* ===== Light theme (white + emerald accent) ===== */
+:root[data-theme="light"] {
+  --bg: #f6f8f7;
+  --panel: #ffffff;
+  --panel-2: #f0f4f2;
+  --border: rgba(6, 78, 59, 0.10);
+  --border-soft: rgba(6, 78, 59, 0.07);
+  --text: #0c1f1a;
+  --text-dim: #5b6f68;
+  --emerald: #059669;
+  --amber: #d97706;
+  --red: #dc2626;
+}
+:root[data-theme="light"] body {
+  background: var(--bg);
+}
+:root[data-theme="light"] .card,
+:root[data-theme="light"] table,
+:root[data-theme="light"] .kpi,
+:root[data-theme="light"] .agent-card,
+:root[data-theme="light"] .modal {
+  background: var(--panel);
+  box-shadow: 0 2px 12px rgba(6, 78, 59, 0.06);
+}
+:root[data-theme="light"] th { background: var(--panel-2); color: #47655c; }
+:root[data-theme="light"] td b,
+:root[data-theme="light"] .kpi-value,
+:root[data-theme="light"] .nav-btn.active,
+:root[data-theme="light"] h2 { color: var(--text); }
+:root[data-theme="light"] h2 { color: #047857; }
+:root[data-theme="light"] .mono { color: #3d5a52; }
+:root[data-theme="light"] .muted { color: var(--text-dim); }
+:root[data-theme="light"] button.secondary { background: #fff; border-color: var(--border); color: var(--text); }
+:root[data-theme="light"] button.secondary:hover { background: var(--panel-2); }
+:root[data-theme="light"] input, :root[data-theme="light"] select { background: #fff; color: var(--text); }
+:root[data-theme="light"] .scorebar { background: rgba(6, 78, 59, 0.08); }
+:root[data-theme="light"] .tabbar { background: rgba(255,255,255,0.92); }
+:root[data-theme="light"] .nav-btn { color: var(--text-dim); }
+:root[data-theme="light"] .nav-btn.active { background: rgba(5,150,105,0.10); color: #047857; }
+:root[data-theme="light"] .side { border-right-color: var(--border); }
+:root[data-theme="light"] .topbar { background: linear-gradient(180deg, var(--bg) 70%, transparent); }
+:root[data-theme="light"] .chart-axis, :root[data-theme="light"] .chart-legend { color: var(--text-dim); }
+:root[data-theme="light"] .theme-btn { display: inline-flex; align-items: center; padding: 7px 10px; }
+:root[data-theme="light"] .grad-text {
+  background: linear-gradient(92deg, #047857, #10b981);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
