@@ -119,7 +119,7 @@ export default function Dashboard() {
   const [traceResults, setTraceResults] = useState<any[] | null>(null);
   const [copied, setCopied] = useState(false);
   const [showConnect, setShowConnect] = useState(false);
-  const [ciTab, setCiTab] = useState<"mcp" | "sdk">("mcp");
+  const [ciTab, setCiTab] = useState<"mcp" | "sdk" | "plugin">("mcp");
   const [copiedKey, setCopiedKey] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
 
@@ -294,6 +294,20 @@ curl -s -X POST "$API/v1/payments/request" \\
   -H "content-type: application/json" \\
   -H "x-veritas-agent-token: $TOKEN" \\
   -d '{"amount_micro_usdc":2500000,"currency":"USDC","job_type":"api_call"}'`;
+  const pluginCode = `// Coinbase AgentKit — plug Veritas50 into the agent's wallet stack
+import { veritas50Plugin } from "@veritas50/agentkit-plugin";
+
+const agentKit = new AgentKit({ ... });
+agentKit.use(veritas50Plugin({
+  apiUrl: "${API}",
+  apiKey: "${token}",          // payment guarantee + credit score
+}));
+
+// ElizaOS — same plugin surface
+runtime.registerPlugin(veritas50Plugin({
+  apiUrl: "${API}",
+  apiKey: "${token}",
+}));`;
 
   const copyMcp = async () => {
     const cfg = {
@@ -762,6 +776,7 @@ curl -s -X POST "$API/v1/payments/request" \\
             <div className="modal-tabs">
               <button className={ciTab === "mcp" ? "active" : ""} onClick={() => setCiTab("mcp")}>{t("ciTabMcp")}</button>
               <button className={ciTab === "sdk" ? "active" : ""} onClick={() => setCiTab("sdk")}>{t("ciTabSdk")}</button>
+              <button className={ciTab === "plugin" ? "active" : ""} onClick={() => setCiTab("plugin")}>{t("ciTabPlugin")}</button>
             </div>
             <div className="modal-body">
               {ciTab === "mcp" ? (
@@ -785,7 +800,7 @@ curl -s -X POST "$API/v1/payments/request" \\
                     </div>
                   </div>
                 </>
-              ) : (
+              ) : ciTab === "sdk" ? (
                 <>
                   <div className="muted" style={{ marginBottom: 10 }}>{t("ciNote")}</div>
                   <div className="ci-block">
@@ -803,6 +818,19 @@ curl -s -X POST "$API/v1/payments/request" \\
                       <code className="mono code-block">{curlCode}</code>
                       <button className="secondary" onClick={() => copyIt(curlCode, "curl")}>
                         {copiedKey === "curl" ? t("mcpCopied") : "Copy"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="muted" style={{ marginBottom: 10 }}>{t("ciPluginNote")}</div>
+                  <div className="ci-block">
+                    <div className="ci-label">{t("ciPluginSdk")}</div>
+                    <div className="code-row">
+                      <code className="mono code-block">{pluginCode}</code>
+                      <button className="secondary" onClick={() => copyIt(pluginCode, "plugin")}>
+                        {copiedKey === "plugin" ? t("mcpCopied") : "Copy"}
                       </button>
                     </div>
                   </div>

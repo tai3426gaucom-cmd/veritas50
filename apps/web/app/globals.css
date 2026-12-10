@@ -317,3 +317,4 @@ th { background: var(--panel-2); }
 }
 .chain-badge.wait { border-color: var(--border); color: var(--text-dim); }
 :root[data-theme="light"] .chain-badge.wait { color: var(--text-dim); }
+.modal-tabs { overflow-x: auto; }
