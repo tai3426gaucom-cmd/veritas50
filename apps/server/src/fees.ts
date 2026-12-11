@@ -93,10 +93,17 @@ export async function quoteDepositLive(
       fromAddress: cfg.svm ? SVM_DUMMY_FROM : EVM_DUMMY_FROM,
     }).toString();
     const res = await fetch(url, {
-      headers: apiKey ? { "x-lifi-api-key": apiKey } : {},
-      signal: AbortSignal.timeout(5000),
+      headers: {
+        accept: "application/json",
+        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
+        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
+      },
+      signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.log("lifi quote http", res.status);
+      return null;
+    }
     const j: any = await res.json();
     const est = j?.estimate;
     if (!est) return null;
@@ -119,7 +126,8 @@ export async function quoteDepositLive(
       lifi_quote_id: j?.id ?? undefined,
       estimated_seconds: Number.isFinite(Number(est.executionDuration)) ? Number(est.executionDuration) : undefined,
     };
-  } catch {
+  } catch (e) {
+    console.log("lifi quote error:", String(e));
     return null;
   }
 }
