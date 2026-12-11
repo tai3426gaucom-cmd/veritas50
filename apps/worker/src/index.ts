@@ -943,6 +943,14 @@ app.post("/v1/investigations", async (c) => {
         const ns = Math.min(ag.score, 40);
         await setScore(db, ag.id, ns, "investigation", undefined, { delta: ns - ag.score, reason: reason ?? "investigation confirmed" });
       }
+    } else if (subject_type === "entity") {
+      const ent = await db.prepare("SELECT * FROM entities WHERE id = ?").bind(subject_id).first<any>();
+      if (ent) {
+        const ns = Math.min(ent.score ?? 50, 40);
+        await db.prepare("UPDATE entities SET score = ?, violations = violations + 1 WHERE id = ?").bind(ns, subject_id).run();
+        await db.prepare("INSERT INTO entity_score_history (entity_id, score, delta, reason, ref_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .bind(subject_id, ns, ns - (ent.score ?? 50), reason ?? "investigation confirmed", id, t).run();
+      }
     }
   }
   await appendLog(db, { agentId: "system", kind: "investigation", refId: subject_id,
@@ -956,21 +964,46 @@ app.get("/v1/investigations", async (c) => {
   return c.json(results);
 });
 
+// entity (developer/operator) reputation — separate from agent scores
+app.get("/v1/entities/:id/score", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const ent = await c.env.DB.prepare("SELECT * FROM entities WHERE id = ?").bind(c.req.param("id")).first<any>();
+  if (!ent) return c.json({ error: "entity not found" }, 404);
+  const { results: history } = await c.env.DB.prepare("SELECT * FROM entity_score_history WHERE entity_id = ? ORDER BY created_at DESC LIMIT 100")
+    .bind(c.req.param("id")).all();
+  return c.json({ entity_id: ent.id, kind: ent.kind, name: ent.name, score: ent.score ?? 50,
+    tier: tierOf(ent.score ?? 50), violations: ent.violations ?? 0, history });
+});
+
+// dispute / re-review for entity evaluations
+app.post("/v1/entities/:id/dispute", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { reason } = await c.req.json().catch(() => ({}));
+  const t = nowSec();
+  await c.env.DB.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, 'entity', ?, 'warning', ?, ?, ?)")
+    .bind(newId("inv"), c.req.param("id"), `entity score dispute: ${reason ?? "re-review requested"}`, JSON.stringify({ type: "dispute" }), t).run();
+  await appendLog(c.env.DB, { agentId: "system", kind: "investigation", refId: c.req.param("id"),
+    payload: { subject_type: "entity", stage: "warning", reason: "dispute" } });
+  return c.json({ ok: true, reopened: true }, 201);
+});
+
 // ---- internal ledger: allocatable value of inspection-pending certs ----
 const certAvailable = async (db: D1Database, certId: string): Promise<{ cert: CertRow; allocated: number; available: number } | { error: string }> => {
   const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(certId).first<CertRow>();
   if (!cert) return { error: "certificate not found" };
   const alloc = await db.prepare(
-    "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL"
-  ).bind(certId).first<{ s: number }>();
+    "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+  ).bind(certId, nowSec()).first<{ s: number }>();
   const allocated = alloc?.s ?? 0;
-  return { cert, allocated, available: cert.amount_micro_usdc - allocated };
+  // loss cap: never allocate more than 90% of certificate face value
+  const cap = Math.floor(cert.amount_micro_usdc * 0.9);
+  return { cert, allocated: Math.min(allocated, cap), available: Math.max(0, cap - allocated) };
 };
 
 app.post("/v1/certificates/:id/allocate", async (c) => {
   const db = c.env.DB;
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
-  const { amount_micro_usdc, to_ref, alloc_key, from_agent } = await c.req.json().catch(() => ({}));
+  const { amount_micro_usdc, to_ref, alloc_key, from_agent, expires_at } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0 || !to_ref || !alloc_key)
     return c.json({ error: "amount_micro_usdc, to_ref and alloc_key required" }, 400);
   const v = await certAvailable(db, c.req.param("id"));
@@ -985,12 +1018,37 @@ app.post("/v1/certificates/:id/allocate", async (c) => {
   if (amount_micro_usdc > v.available)
     return c.json({ error: `insufficient allocatable value (${v.available} available)` }, 409);
   const id = newId("alc");
-  await db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, nowSec()).run();
+  await db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, expires_at ?? null, nowSec()).run();
   await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "allocate", refId: cert.id,
     payload: { allocation_id: id, amount_micro_usdc, to_ref: maskPayee(to_ref), alloc_key } });
   return c.json({ ok: true, allocation_id: id, allocated_micro_usdc: amount_micro_usdc,
     available_micro_usdc: v.available - amount_micro_usdc }, 201);
+});
+
+// void an allocation (value returns to the cert's allocatable pool)
+app.post("/v1/certificates/:id/allocations/:allocId/void", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { reason } = await c.req.json().catch(() => ({}));
+  const t = nowSec();
+  const a = await c.env.DB.prepare("SELECT * FROM cert_allocations WHERE id = ? AND cert_id = ? AND voided_at IS NULL")
+    .bind(c.req.param("allocId"), c.req.param("id")).first<any>();
+  if (!a) return c.json({ error: "active allocation not found" }, 404);
+  await c.env.DB.prepare("UPDATE cert_allocations SET voided_at = ? WHERE id = ?").bind(t, a.id).run();
+  await appendLog(c.env.DB, { agentId: a.from_agent ?? "system", kind: "deallocate", refId: c.req.param("id"),
+    payload: { allocation_id: a.id, amount_micro_usdc: a.amount_micro_usdc, reason: reason ?? null } });
+  return c.json({ ok: true, voided: a.id });
+});
+
+// bulk void all active allocations on a cert (rejected/disputed certs)
+app.post("/v1/certificates/:id/reject-allocations", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const t = nowSec();
+  const r = await c.env.DB.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL")
+    .bind(t, c.req.param("id")).run();
+  await appendLog(c.env.DB, { agentId: "system", kind: "deallocate", refId: c.req.param("id"),
+    payload: { bulk_void: true, count: r.meta.changes ?? 0 } });
+  return c.json({ ok: true, voided_count: r.meta.changes ?? 0 });
 });
 
 app.get("/v1/certificates/:id/balance", async (c) => {

@@ -202,7 +202,27 @@ function migrate(db: DB) {
       UNIQUE(cert_id, alloc_key)
     );
     CREATE INDEX IF NOT EXISTS idx_alloc_cert ON cert_allocations(cert_id, voided_at);
+
+    -- entity (developer/operator) reputation — fully separate from agents
+    CREATE TABLE IF NOT EXISTS entity_score_history (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_id  TEXT NOT NULL REFERENCES entities(id),
+      score      REAL NOT NULL,
+      delta      REAL NOT NULL,
+      reason     TEXT,
+      ref_id     TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_esh_entity ON entity_score_history(entity_id);
   `);
+  // ALTERs are not idempotent in SQLite — apply tolerantly on every boot
+  for (const sql of [
+    "ALTER TABLE entities ADD COLUMN score REAL NOT NULL DEFAULT 50",
+    "ALTER TABLE entities ADD COLUMN violations INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE cert_allocations ADD COLUMN expires_at INTEGER",
+  ]) {
+    try { db.exec(sql); } catch { /* column already exists */ }
+  }
   // backfill trace ids for pre-existing certificates
   db.exec("UPDATE certificates SET trace_id = 'trc_' || substr(id, 6) WHERE trace_id IS NULL");
 }

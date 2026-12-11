@@ -847,6 +847,14 @@ export function createApp(db: DB, opts: AppOptions = {}) {
         const ag = getAgent(subject_id);
         if (ag) setScore(ag.id, Math.min(ag.score, 40), "investigation", undefined,
           { delta: Math.min(ag.score, 40) - ag.score, reason: reason ?? "investigation confirmed" });
+      } else if (subject_type === "entity") {
+        const ent = db.prepare("SELECT * FROM entities WHERE id = ?").get(subject_id) as any;
+        if (ent) {
+          const ns = Math.min(ent.score ?? 50, 40);
+          db.prepare("UPDATE entities SET score = ?, violations = violations + 1 WHERE id = ?").run(ns, subject_id);
+          db.prepare("INSERT INTO entity_score_history (entity_id, score, delta, reason, ref_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .run(subject_id, ns, ns - (ent.score ?? 50), reason ?? "investigation confirmed", id, t);
+        }
       }
     }
     appendLog(db, { agentId: "system", kind: "investigation", refId: subject_id,
@@ -859,6 +867,28 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     res.json(db.prepare("SELECT * FROM investigations ORDER BY created_at DESC LIMIT 200").all());
   });
 
+  // entity (developer/operator) reputation — separate from agent scores
+  app.get("/v1/entities/:id/score", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const ent = db.prepare("SELECT * FROM entities WHERE id = ?").get(req.params.id) as any;
+    if (!ent) return res.status(404).json({ error: "entity not found" });
+    const history = db.prepare("SELECT * FROM entity_score_history WHERE entity_id = ? ORDER BY created_at DESC LIMIT 100").all(req.params.id);
+    res.json({ entity_id: ent.id, kind: ent.kind, name: ent.name, score: ent.score ?? 50,
+      tier: tierOf(ent.score ?? 50), violations: ent.violations ?? 0, history });
+  });
+
+  // dispute / re-review for entity evaluations
+  app.post("/v1/entities/:id/dispute", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const { reason } = req.body ?? {};
+    const t = now();
+    db.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, 'entity', ?, 'warning', ?, ?, ?)")
+      .run(newId("inv"), req.params.id, `entity score dispute: ${reason ?? "re-review requested"}`, JSON.stringify({ type: "dispute" }), t);
+    appendLog(db, { agentId: "system", kind: "investigation", refId: req.params.id,
+      payload: { subject_type: "entity", stage: "warning", reason: "dispute" } });
+    res.status(201).json({ ok: true, reopened: true });
+  });
+
   // ---- internal ledger: allocatable value of inspection-pending certs ----
   // No funds move. available = amount - active allocations. Idempotent via
   // UNIQUE(cert_id, alloc_key); rejected/settled certs cannot be allocated.
@@ -866,14 +896,16 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(certId) as CertRow | undefined;
     if (!cert) return { error: "certificate not found" };
     const alloc = db.prepare(
-      "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL"
-    ).get(certId) as { s: number };
-    return { cert, allocated: alloc.s, available: cert.amount_micro_usdc - alloc.s };
+      "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+    ).get(certId, now()) as { s: number };
+    // loss cap: never allocate more than 90% of certificate face value
+    const cap = Math.floor(cert.amount_micro_usdc * 0.9);
+    return { cert, allocated: Math.min(alloc.s, cap), available: Math.max(0, cap - alloc.s) } as const;
   };
 
   app.post("/v1/certificates/:id/allocate", (req, res) => {
     if (!requireParent(req, res)) return;
-    const { amount_micro_usdc, to_ref, alloc_key, from_agent } = req.body ?? {};
+    const { amount_micro_usdc, to_ref, alloc_key, from_agent, expires_at } = req.body ?? {};
     if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0 || !to_ref || !alloc_key)
       return res.status(400).json({ error: "amount_micro_usdc, to_ref and alloc_key required" });
     const v = certAvailable(req.params.id);
@@ -887,12 +919,39 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     if (amount_micro_usdc > v.available)
       return res.status(409).json({ error: `insufficient allocatable value (${v.available} available)` });
     const id = newId("alc");
-    db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, now());
+    db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, expires_at ?? null, now());
     appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "allocate", refId: cert.id,
       payload: { allocation_id: id, amount_micro_usdc, to_ref: maskPayee(to_ref), alloc_key } });
     res.status(201).json({ ok: true, allocation_id: id, allocated_micro_usdc: amount_micro_usdc,
       available_micro_usdc: v.available - amount_micro_usdc });
+  });
+
+  // void an allocation (frees value back; downstream impact = value returns
+  // to the cert's allocatable pool — recorded in audit log)
+  app.post("/v1/certificates/:id/allocations/:allocId/void", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const { reason } = req.body ?? {};
+    const t = now();
+    const a = db.prepare("SELECT * FROM cert_allocations WHERE id = ? AND cert_id = ? AND voided_at IS NULL")
+      .get(req.params.allocId, req.params.id) as any;
+    if (!a) return res.status(404).json({ error: "active allocation not found" });
+    db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE id = ?").run(t, a.id);
+    appendLog(db, { agentId: a.from_agent ?? "system", kind: "deallocate", refId: req.params.id,
+      payload: { allocation_id: a.id, amount_micro_usdc: a.amount_micro_usdc, reason: reason ?? null } });
+    res.json({ ok: true, voided: a.id });
+  });
+
+  // downstream impact: allocations on a cert are voided automatically when
+  // the certificate itself is rejected/disputed before settlement
+  app.post("/v1/certificates/:id/reject-allocations", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const t = now();
+    const r = db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL")
+      .run(t, req.params.id);
+    appendLog(db, { agentId: "system", kind: "deallocate", refId: req.params.id,
+      payload: { bulk_void: true, count: r.changes } });
+    res.json({ ok: true, voided_count: r.changes });
   });
 
   app.get("/v1/certificates/:id/balance", (req, res) => {
