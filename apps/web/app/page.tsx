@@ -464,6 +464,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               <div className="muted" style={{ marginTop: 8 }}>
                 • {t("feeStd")}<br />
                 • {t("feeGuaranteeOpt")}<br />
+                • {t("linkOwnerNote")}<br />
                 • {t("feeApi")}
               </div>
             </div>
@@ -772,6 +773,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               <div className="muted" style={{ marginTop: 8 }}>
                 • {t("feeStd")}<br />
                 • {t("feeGuaranteeOpt")}<br />
+                • {t("linkOwnerNote")}<br />
                 • {t("feeApi")}
               </div>
             </div>

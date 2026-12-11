@@ -49,6 +49,7 @@ function migrate(db: DB) {
       payment_fee_micro_usdc INTEGER NOT NULL DEFAULT 0, -- 1.5% platform fee on the payment amount
       strict_audit         INTEGER NOT NULL DEFAULT 0, -- 1 = same-recipient high-frequency (5+/10s) strict audit mode
       trace_id             TEXT,                      -- evidence-trail trace number (trc_...)
+      payee_norm           TEXT,                      -- normalized counterparty for wash-trade detection
       created_at            INTEGER NOT NULL,
       completed_at          INTEGER,
       settled_at            INTEGER
@@ -131,6 +132,9 @@ function migrate(db: DB) {
   }
   if (!cols.some((c) => c.name === "trace_id")) {
     db.exec("ALTER TABLE certificates ADD COLUMN trace_id TEXT");
+  }
+  if (!cols.some((c) => c.name === "payee_norm")) {
+    db.exec("ALTER TABLE certificates ADD COLUMN payee_norm TEXT");
   }
   // backfill trace ids for pre-existing certificates
   db.exec("UPDATE certificates SET trace_id = 'trc_' || substr(id, 6) WHERE trace_id IS NULL");

@@ -47,3 +47,33 @@ export function applyViolation(currentScore: number, violations: number): Violat
   const cascades = newScore <= 44;
   return { newScore, cascades };
 }
+
+// ---------- reputation growth rules (owner-linked vs standalone) ----------
+// Kept in sync with apps/worker/src/lib.ts.
+
+export const LINKED_DAILY_CAP = 1.0;
+export const STANDALONE_DAILY_CAP = 0.5;
+export const LINKED_SCORE_CAP = 100;
+export const STANDALONE_SCORE_CAP = 79;
+export const VOLUME_TIER_MICRO_USDC = 10_000_000_000; // $10,000 in micro-USDC
+export const VOLUME_TIER_FEE_BPS = 50;                // 0.5%
+export const PARENT_PREMIUM_AVG_SCORE = 75;
+export const PARENT_PREMIUM_INITIAL_SCORE = 55;
+
+export function baseCompletionBonus(linked: boolean, amountMicroUsdc: number): number {
+  const usd = amountMicroUsdc / 1e6;
+  if (usd < 1) return 0;
+  const t = Math.min(usd / 100, 1);
+  const b = linked ? 0.1 + 0.4 * t : 0.05 + 0.15 * t;
+  return Math.round(b * 100) / 100;
+}
+
+export function applyDailyCap(bonus: number, gainedToday: number, linked: boolean): number {
+  const cap = linked ? LINKED_DAILY_CAP : STANDALONE_DAILY_CAP;
+  const remaining = Math.round((cap - gainedToday) * 100) / 100;
+  return Math.max(0, Math.min(bonus, remaining));
+}
+
+export function scoreCapFor(linked: boolean): number {
+  return linked ? LINKED_SCORE_CAP : STANDALONE_SCORE_CAP;
+}

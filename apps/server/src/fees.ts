@@ -14,8 +14,8 @@ export const PAYMENT_FEE_BPS = 80;          // 0.8%
 export const MICRO_USAGE_FEE_MICRO_USDC = 1000; // 0.001 USDC per call
 export const FREE_TIER_MONTHLY_CALLS = 1000;
 
-export function paymentFeeMicro(amountMicroUsdc: number): number {
-  return Math.floor((amountMicroUsdc * PAYMENT_FEE_BPS) / 10_000);
+export function paymentFeeMicro(amountMicroUsdc: number, bps: number = PAYMENT_FEE_BPS): number {
+  return Math.floor((amountMicroUsdc * bps) / 10_000);
 }
 
 export function currentMonth(nowSecValue: number): string {

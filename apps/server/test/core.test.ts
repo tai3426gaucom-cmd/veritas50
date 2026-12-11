@@ -165,11 +165,11 @@ test("completion audit: wrong instruction hash → violation, score 50→45 grac
   assert.equal(me.json.violations, 1);
 });
 
-test("clean completion → score bonus (max +5) and settlement audit passes", async () => {
+test("clean completion → proportional score bonus and settlement audit passes", async () => {
   const a = await register("agent-e");
   const req = await api("POST", "/v1/payments/request", {
     agentId: a.agent_id, secret: a.hmac_secret,
-    body: { amount_micro_usdc: 100, job_type: "light", payee: "x", parent_instruction_hash: "h1" },
+    body: { amount_micro_usdc: 100_000_000, job_type: "light", payee: "x", parent_instruction_hash: "h1" },
   });
   const certId = req.json.certificate_id;
   const done = await api("POST", `/v1/payments/${certId}/complete`, {
@@ -177,9 +177,9 @@ test("clean completion → score bonus (max +5) and settlement audit passes", as
     body: { instruction_hash_echo: "h1", result: { delivered: true } },
   });
   assert.equal(done.status, 200);
-  assert.equal(done.json.score_bonus, 5);
+  assert.equal(done.json.score_bonus, 0.2); // standalone agent, $100 → +0.2 (cap 79)
   const me = await api("GET", "/v1/agents/me", { agentId: a.agent_id, secret: a.hmac_secret });
-  assert.equal(me.json.score, 55);
+  assert.equal(me.json.score, 50.2);
   // run settlement-time audit → cert marked settled, chain intact
   const audit = await api("POST", "/v1/audit/run", { parent: true });
   assert.ok(audit.json.audited >= 1);
@@ -252,7 +252,7 @@ test("self score-history & masked transaction evidence", async () => {
   const a = await register("agent-self");
   const req = await api("POST", "/v1/payments/request", {
     agentId: a.agent_id, secret: a.hmac_secret,
-    body: { amount_micro_usdc: 100, job_type: "light", payee: "0x1234567890abcdef1234567890abcdef12345678", parent_instruction_hash: "ih_x", memo: "secret-prompt-body" },
+    body: { amount_micro_usdc: 100_000_000, job_type: "light", payee: "0x1234567890abcdef1234567890abcdef12345678", parent_instruction_hash: "ih_x", memo: "secret-prompt-body" },
   });
   const certId = req.json.certificate_id;
   await api("POST", `/v1/payments/${certId}/complete`, {
@@ -261,8 +261,8 @@ test("self score-history & masked transaction evidence", async () => {
   });
   const h = await api("GET", "/v1/agents/me/score-history", { agentId: a.agent_id, secret: a.hmac_secret });
   assert.equal(h.status, 200);
-  const bonus = h.json.history.find((e: any) => e.delta === 5);
-  assert.ok(bonus, "expected +5 score_change entry");
+  const bonus = h.json.history.find((e: any) => e.delta === 0.2);
+  assert.ok(bonus, "expected +0.2 score_change entry");
   assert.match(bonus.reason, /正常完了/);
   const tx = await api("GET", "/v1/agents/me/transactions", { agentId: a.agent_id, secret: a.hmac_secret });
   assert.equal(tx.status, 200);

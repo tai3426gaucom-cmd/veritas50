@@ -45,3 +45,42 @@ export function applyViolation(currentScore: number, priorViolations: number): V
     : Math.max(1, currentScore - 10);  // consecutive violations drop below 44
   return { newScore, cascades: newScore <= 44 };
 }
+
+// ---------- reputation growth rules (owner-linked vs standalone) ----------
+// Linked agents (parent_id set, even a single-agent owner account) earn
+// faster but are still rate-limited to +1.0/day so 50 -> 85 takes >= 35 days
+// of consistent history. Standalone trial agents earn slower, cap at +0.5/day
+// and can never pass 79 (no Verified badge without an owner link).
+
+export const LINKED_DAILY_CAP = 1.0;
+export const STANDALONE_DAILY_CAP = 0.5;
+export const LINKED_SCORE_CAP = 100;
+export const STANDALONE_SCORE_CAP = 79;
+
+/** Parent-group volume tier: > $10k/month settled volume unlocks 0.5% fee. */
+export const VOLUME_TIER_MICRO_USDC = 10_000_000_000; // $10,000 in micro-USDC
+export const VOLUME_TIER_FEE_BPS = 50;                // 0.5%
+
+/** Owner-link incentive: family average score >= 75 grants +5 starting score. */
+export const PARENT_PREMIUM_AVG_SCORE = 75;
+export const PARENT_PREMIUM_INITIAL_SCORE = 55;
+
+/** Proportional completion bonus. <$1 payments earn nothing (wash/dust guard). */
+export function baseCompletionBonus(linked: boolean, amountMicroUsdc: number): number {
+  const usd = amountMicroUsdc / 1e6;
+  if (usd < 1) return 0;
+  const t = Math.min(usd / 100, 1); // scales to max at $100
+  const b = linked ? 0.1 + 0.4 * t : 0.05 + 0.15 * t;
+  return Math.round(b * 100) / 100;
+}
+
+/** Clamp a raw bonus by the agent's remaining daily gain allowance. */
+export function applyDailyCap(bonus: number, gainedToday: number, linked: boolean): number {
+  const cap = linked ? LINKED_DAILY_CAP : STANDALONE_DAILY_CAP;
+  const remaining = Math.round((cap - gainedToday) * 100) / 100;
+  return Math.max(0, Math.min(bonus, remaining));
+}
+
+export function scoreCapFor(linked: boolean): number {
+  return linked ? LINKED_SCORE_CAP : STANDALONE_SCORE_CAP;
+}

@@ -9,11 +9,17 @@ import { slaDeadline } from "./sla.js";
 import {
   quoteDeposit,
   paymentFeeMicro,
+  PAYMENT_FEE_BPS,
   MICRO_USAGE_FEE_MICRO_USDC,
   FREE_TIER_MONTHLY_CALLS,
   currentMonth,
 } from "./fees.js";
-import { tierOf, publicView, cleanBonus, applyViolation } from "./score.js";
+import {
+  tierOf, publicView, applyViolation,
+  baseCompletionBonus, applyDailyCap, scoreCapFor,
+  VOLUME_TIER_MICRO_USDC, VOLUME_TIER_FEE_BPS,
+  PARENT_PREMIUM_AVG_SCORE, PARENT_PREMIUM_INITIAL_SCORE,
+} from "./score.js";
 
 export interface AppOptions {
   now?: () => number; // unix seconds, injectable for tests
@@ -35,6 +41,7 @@ interface CertRow {
   score_at_issue: number; guarantee: number; created_at: number; completed_at: number | null; settled_at: number | null;
   payment_fee_micro_usdc: number;
   strict_audit: number; trace_id: string | null;
+  payee_norm?: string | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -128,6 +135,43 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   const getAgent = (id: string) =>
     db.prepare("SELECT * FROM agents WHERE id = ?").get(id) as AgentRow | undefined;
 
+  const findAgentByPayee = (payeeNorm: string) =>
+    db.prepare("SELECT * FROM agents WHERE id = ? OR lower(name) = ?").get(payeeNorm, payeeNorm) as AgentRow | undefined;
+
+  const gainedScoreLast24h = (agentId: string): number => {
+    const rows = db.prepare(
+      "SELECT payload FROM audit_logs WHERE agent_id = ? AND kind = 'score_change' AND created_at > ?"
+    ).all(agentId, now() - 86400) as Array<{ payload: string }>;
+    let gained = 0;
+    for (const r of rows) {
+      try {
+        const d = (JSON.parse(r.payload) as { delta?: number })?.delta;
+        if (typeof d === "number" && d > 0) gained += d;
+      } catch { /* ignore malformed payload */ }
+    }
+    return Math.round(gained * 100) / 100;
+  };
+
+  const effectiveFeeBps = (agent: AgentRow): number => {
+    if (!agent.parent_id) return PAYMENT_FEE_BPS;
+    const row = db.prepare(
+      `SELECT COALESCE(SUM(c.amount_micro_usdc), 0) AS vol
+       FROM certificates c JOIN agents a ON c.agent_id = a.id
+       WHERE (a.id = ? OR a.parent_id = ?)
+         AND c.status = 'completed' AND c.completed_at IS NOT NULL
+         AND c.completed_at > ?`
+    ).get(agent.parent_id, agent.parent_id, now() - 30 * 86400) as { vol: number } | undefined;
+    return (row?.vol ?? 0) > VOLUME_TIER_MICRO_USDC ? VOLUME_TIER_FEE_BPS : PAYMENT_FEE_BPS;
+  };
+
+  const initialScoreFor = (parentId: string | null): number => {
+    if (!parentId) return 50;
+    const row = db.prepare(
+      "SELECT AVG(score) AS avg FROM agents WHERE id = ? OR parent_id = ?"
+    ).get(parentId, parentId) as { avg: number | null } | undefined;
+    return (row?.avg ?? 0) >= PARENT_PREMIUM_AVG_SCORE ? PARENT_PREMIUM_INITIAL_SCORE : 50;
+  };
+
   const alert = (agentId: string, parentId: string | null, kind: string, message: string) => {
     db.prepare(
       "INSERT INTO alerts (agent_id, parent_id, kind, message, created_at) VALUES (?, ?, ?, ?, ?)"
@@ -135,7 +179,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   };
 
   const setScore = (agentId: string, newScore: number, kind: string, refId?: string, extra?: Record<string, unknown>) => {
-    const clamped = Math.max(1, Math.min(100, Math.round(newScore)));
+    const clamped = Math.max(1, Math.min(100, Math.round(newScore * 100) / 100));
     db.prepare("UPDATE agents SET score = ? WHERE id = ?").run(clamped, agentId);
     appendLog(db, { agentId, kind: "score_change", refId, payload: { score: clamped, ...extra } });
   };
@@ -279,11 +323,12 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     }
     const id = newId("agt");
     const secret = randomSecret();
+    const initialScore = initialScoreFor(parentId);
     db.prepare(
-      "INSERT INTO agents (id, parent_id, name, hmac_secret, score, created_at) VALUES (?, ?, ?, ?, 50, ?)"
-    ).run(id, parentId, name, secret, now());
+      "INSERT INTO agents (id, parent_id, name, hmac_secret, score, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(id, parentId, name, secret, initialScore, now());
     appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
-    res.status(201).json({ agent_id: id, hmac_secret: secret, score: 50, tier: tierOf(50) });
+    res.status(201).json({ agent_id: id, hmac_secret: secret, score: initialScore, tier: tierOf(initialScore) });
   });
 
   /** Agent links itself under a parent (or parent links child via parent token). */
@@ -487,18 +532,19 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     const status = rateHit ? "frozen" : "issued";
     const deadline = rateHit ? null : slaDeadline(job_type, t);
 
-    // ① payment/certificate fee: 1.5% of the amount (special audit fee 30–50%
-    // is charged separately on anomalous certificates at settlement).
-    const feeMicro = paymentFeeMicro(amount_micro_usdc);
+    // ① payment/certificate fee: 0.8% standard, 0.5% for owner-linked agents
+    // whose parent group settled > $10k in the last 30 days (volume tier).
+    const feeBps = effectiveFeeBps(agent);
+    const feeMicro = paymentFeeMicro(amount_micro_usdc, feeBps);
     db.prepare(
       `INSERT INTO certificates
        (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
         sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-        payment_fee_micro_usdc, strict_audit, trace_id, created_at)
-       VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, created_at)
+       VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
       deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-      feeMicro, strictAudit ? 1 : 0, traceId, t);
+      feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, t);
 
     appendLog(db, {
       agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
@@ -526,7 +572,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       sla_deadline: deadline, expires_at: deadline,
       amount_micro_usdc, job_type, score_at_issue: agent.score,
       payment_fee_micro_usdc: feeMicro,
-      platform_fee_bps: 80,
+      platform_fee_bps: feeBps,
       trace_id: traceId,
       strict_audit: strictAudit,
     });
@@ -563,11 +609,34 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       payload: { execution_hash: executionHash, result_hash: sha256Hex(JSON.stringify(result ?? {})), trace_id: cert.trace_id ?? null } });
 
     // Time-diff audit #2 (settlement-time re-check happens in /v1/audit/run before batch settle).
-    // Clean completion → score bonus (max +5).
-    const bonus = cleanBonus(agent.score);
-    setScore(agent.id, agent.score + bonus, "score_change", cert.id, { delta: bonus, reason: "正常完了・時間差監査パス" });
+    // Reputation growth: proportional bonus, daily cap, standalone score cap,
+    // and wash-trade zeroing (same-parent counterparty or same pair completed
+    // within the last 7 days still settles but earns no points).
+    const linked = !!agent.parent_id;
+    let washTrade = false;
+    let washReason: string | null = null;
+    if (cert.payee_norm) {
+      const payeeAgent = findAgentByPayee(cert.payee_norm);
+      if (payeeAgent?.parent_id && agent.parent_id && payeeAgent.parent_id === agent.parent_id) {
+        washTrade = true; washReason = "same_parent_counterparty";
+      } else {
+        const prev = db.prepare(
+          "SELECT 1 AS x FROM certificates WHERE agent_id = ? AND payee_norm = ? AND id != ? AND status = 'completed' AND completed_at > ? LIMIT 1"
+        ).get(agent.id, cert.payee_norm, cert.id, t - 7 * 86400);
+        if (prev) { washTrade = true; washReason = "same_pair_7d"; }
+      }
+    }
+    const gainedToday = gainedScoreLast24h(agent.id);
+    const rawBonus = washTrade ? 0 : baseCompletionBonus(linked, cert.amount_micro_usdc);
+    const bonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
+    const cap = scoreCapFor(linked);
+    const newScore = Math.min(cap, agent.score + bonus);
+    const delta = Math.round((newScore - agent.score) * 100) / 100;
+    setScore(agent.id, newScore, "score_change", cert.id, {
+      delta, reason: washTrade ? `正常完了（${washReason}のため加点なし）` : "正常完了・時間差監査パス",
+    });
 
-    res.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash, score_bonus: bonus });
+    res.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash, score_bonus: delta });
   });
 
   app.get("/v1/payments/:id", (req, res) => {
