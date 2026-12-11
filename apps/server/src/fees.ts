@@ -10,7 +10,7 @@
 //    agent request EXCEPT payment issuance). First 1,000 calls/month free;
 //    excess is aggregated and billed at batch settlement.
 
-export const PAYMENT_FEE_BPS = 80;          // 0.8%
+export const PAYMENT_FEE_BPS = 80;             // 0.8%
 export const MICRO_USAGE_FEE_MICRO_USDC = 1000; // 0.001 USDC per call
 export const FREE_TIER_MONTHLY_CALLS = 1000;
 
@@ -45,6 +45,83 @@ export interface DepositQuote {
   network_fee_micro_usdc: number;        // charged ON TOP to the user
   user_pays_micro_usdc: number;          // target + fee (deducted at source)
   gas_sponsored: boolean;                // Base-internal settlement gas = platform pays
+}
+
+// ---------- live LI.FI quotes (li.quest) ----------
+// Real cross-chain quotes fetched at request time; falls back to the static
+// LIFI_NETWORK_FEE_MICRO table when the API is unreachable. Set LIFI_API_KEY
+// (optional) for higher rate limits; LIFI_LIVE=0 disables live quotes.
+
+const LIFI_API = "https://li.quest/v1";
+const BASE_CHAIN_ID = 8453;
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const EVM_DUMMY_FROM = "0x000000000000000000000000000000000000dEaD";
+const SVM_DUMMY_FROM = "11111111111111111111111111111111";
+
+export const LIFI_CHAINS: Record<string, { chainId: number; usdc: string; svm?: boolean }> = {
+  ethereum: { chainId: 1, usdc: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" },
+  arbitrum: { chainId: 42161, usdc: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" },
+  optimism: { chainId: 10, usdc: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" },
+  polygon: { chainId: 137, usdc: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359" },
+  solana: { chainId: 1151111081099710, usdc: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", svm: true },
+};
+
+export interface LiveDepositQuote extends DepositQuote {
+  live: true;
+  lifi_quote_id?: string;
+  estimated_seconds?: number;
+}
+
+/** Fetch a real LI.FI quote. Returns null when unavailable → caller falls back. */
+export async function quoteDepositLive(
+  sourceChain: string,
+  amountMicroUsdc: number,
+  apiKey?: string
+): Promise<LiveDepositQuote | { error: string } | null> {
+  const chain = (sourceChain ?? "").toLowerCase();
+  const cfg = LIFI_CHAINS[chain];
+  if (!cfg || chain === "base") return null; // base = same-chain, no bridge quote needed
+  if (!Number.isInteger(amountMicroUsdc) || amountMicroUsdc <= 0) return null;
+  try {
+    const url = new URL(`${LIFI_API}/quote`);
+    url.search = new URLSearchParams({
+      fromChain: String(cfg.chainId),
+      toChain: String(BASE_CHAIN_ID),
+      fromToken: cfg.usdc,
+      toToken: BASE_USDC,
+      fromAmount: String(amountMicroUsdc),
+      fromAddress: cfg.svm ? SVM_DUMMY_FROM : EVM_DUMMY_FROM,
+    }).toString();
+    const res = await fetch(url, {
+      headers: apiKey ? { "x-lifi-api-key": apiKey } : {},
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const j: any = await res.json();
+    const est = j?.estimate;
+    if (!est) return null;
+    const gasUsd = (Array.isArray(est.gasCosts) ? est.gasCosts : [])
+      .reduce((s: number, g: any) => s + Number(g?.amountUSD ?? 0), 0);
+    const gasFeeMicro = Math.max(0, Math.round(gasUsd * 1e6));
+    const toAmount = Number(est.toAmount);
+    const target = Number.isFinite(toAmount) && toAmount > 0 ? toAmount : amountMicroUsdc;
+    // LI.FI's toAmount already nets bridge+swap+gas — total cost is the
+    // difference between what the user spends and what lands on Base.
+    const totalFeeMicro = Math.max(gasFeeMicro, amountMicroUsdc - target);
+    return {
+      source_chain: chain,
+      destination_chain: "base",
+      target_amount_micro_usdc: target,
+      network_fee_micro_usdc: totalFeeMicro,
+      user_pays_micro_usdc: amountMicroUsdc,
+      gas_sponsored: true,
+      live: true,
+      lifi_quote_id: j?.id ?? undefined,
+      estimated_seconds: Number.isFinite(Number(est.executionDuration)) ? Number(est.executionDuration) : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function quoteDeposit(

@@ -11,7 +11,7 @@ import {
   PARENT_PREMIUM_AVG_SCORE, PARENT_PREMIUM_INITIAL_SCORE,
 } from "./lib";
 import {
-  quoteDeposit, paymentFeeMicro, PAYMENT_FEE_BPS,
+  quoteDeposit, quoteDepositLive, paymentFeeMicro, PAYMENT_FEE_BPS,
   MICRO_USAGE_FEE_MICRO_USDC, FREE_TIER_MONTHLY_CALLS, currentMonth,
 } from "./fees";
 
@@ -21,6 +21,9 @@ export interface Env {
   MASTER_TOKEN?: string;
   /** Optional Slack-compatible webhook for security alerts (freeze, fraud, cascade…). */
   ALERT_WEBHOOK_URL?: string;
+  /** Optional LI.FI API key (rate limits) and live-quote kill switch ("0" = off). */
+  LIFI_API_KEY?: string;
+  LIFI_LIVE?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -848,9 +851,14 @@ app.get("/v1/payments/:id", async (c) => {
 // Other chains → LI.FI bridge/swap fees are charged ON TOP to the user.
 app.post("/v1/deposits/quote", async (c) => {
   const { source_chain, amount_micro_usdc } = await c.req.json().catch(() => ({}));
+  if (c.env.LIFI_LIVE !== "0") {
+    const live = await quoteDepositLive(source_chain, amount_micro_usdc, c.env.LIFI_API_KEY);
+    if (live && !("error" in live)) return c.json({ ...live, fee_source: "lifi" });
+    if (live && "error" in live) return c.json(live, 422);
+  }
   const q = quoteDeposit(source_chain, amount_micro_usdc);
   if ("error" in q) return c.json(q, 422);
-  return c.json(q);
+  return c.json({ ...q, fee_source: "estimate" });
 });
 
 // ---------- settlement queue ----------

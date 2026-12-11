@@ -7,7 +7,7 @@ import {
 } from "./crypto.js";
 import { slaDeadline } from "./sla.js";
 import {
-  quoteDeposit,
+  quoteDeposit, quoteDepositLive,
   paymentFeeMicro,
   PAYMENT_FEE_BPS,
   MICRO_USAGE_FEE_MICRO_USDC,
@@ -27,6 +27,8 @@ export interface AppOptions {
   masterToken?: string;
   /** Monthly free-tier size for the standalone API usage fee (tests may lower it). */
   freeTierCalls?: number;
+  /** Live LI.FI quotes (default: LIFI_LIVE env !== "0"). Tests may disable. */
+  lifiLive?: boolean;
 }
 
 interface AgentRow {
@@ -760,11 +762,17 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   // ---------- LI.FI cross-chain deposit quote (fee rules) ----------
   // Base-internal settlement gas = platform-sponsored (gasless).
   // Other chains → LI.FI bridge/swap fees are charged ON TOP to the user.
-  app.post("/v1/deposits/quote", (req, res) => {
+  app.post("/v1/deposits/quote", async (req, res) => {
     const { source_chain, amount_micro_usdc } = req.body ?? {};
+    const liveEnabled = opts.lifiLive ?? process.env.LIFI_LIVE !== "0";
+    if (liveEnabled) {
+      const live = await quoteDepositLive(source_chain, amount_micro_usdc, process.env.LIFI_API_KEY);
+      if (live && !("error" in live)) return res.json({ ...live, fee_source: "lifi" });
+      if (live && "error" in live) return res.status(422).json(live);
+    }
     const q = quoteDeposit(source_chain, amount_micro_usdc);
     if ("error" in q) return res.status(422).json(q);
-    res.json(q);
+    res.json({ ...q, fee_source: "estimate" });
   });
 
   // ---------- batch settlement queue (what the contract settles) ----------

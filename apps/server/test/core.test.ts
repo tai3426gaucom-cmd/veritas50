@@ -41,7 +41,7 @@ async function register(name: string, parentId?: string) {
 
 before(async () => {
   db = openDb(":memory:");
-  const app = createApp(db, { now, parentToken: "dev-parent-token" });
+  const app = createApp(db, { now, parentToken: "dev-parent-token", lifiLive: false });
   await new Promise<void>((resolve) => {
     server = app.listen(0, () => resolve());
   });
