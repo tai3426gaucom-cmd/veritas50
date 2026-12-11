@@ -443,3 +443,22 @@ th { background: var(--panel-2); }
   border: 1px solid rgba(16,185,129,.4); background: rgba(16,185,129,.05); }
 .demo-cta-text { font-size: 16px; color: var(--text-dim, #9ca3af); margin: 0 0 18px; }
 .demo-cta .demo-btn { display: inline-block; text-decoration: none; }
+
+/* ===== topbar API status pill ===== */
+.api-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700;
+  padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-dim); }
+.api-pill .api-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
+.api-pill.ok { color: var(--emerald); border-color: rgba(16,185,129,.4); background: rgba(16,185,129,.07); }
+.api-pill.ok .api-dot { background: var(--emerald); box-shadow: 0 0 6px rgba(16,185,129,.8); }
+.api-pill.wait { color: #f59e0b; border-color: rgba(245,158,11,.4); }
+.api-pill.wait .api-dot { background: #f59e0b; animation: apiPulse 1s infinite alternate; }
+.api-pill.err { color: #ef4444; border-color: rgba(239,68,68,.45); }
+.api-pill.err .api-dot { background: #ef4444; }
+@keyframes apiPulse { from { opacity: .4; } to { opacity: 1; } }
+
+/* ===== /demo tempo: 2-col steps + compact ===== */
+.demo-steps-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+.demo-steps-grid .demo-step { margin-top: 0; }
+@media (max-width: 980px) { .demo-steps-grid { grid-template-columns: 1fr; } }
+.demo-step { transition: border-color .3s; }
+.demo-step.active-next { border-color: rgba(16,185,129,.55); }

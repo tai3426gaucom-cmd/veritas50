@@ -79,6 +79,9 @@ export default function DemoPage() {
   const [s2Result, setS2Result] = useState<any>(null);
   const [logs, setLogs] = useState<LogRow[]>([]);
   const feedRef = useRef<HTMLDivElement>(null);
+  const step1Ref = useRef<HTMLElement>(null);
+  const step2Ref = useRef<HTMLElement>(null);
+  const step3Ref = useRef<HTMLElement>(null);
 
   const refreshLogs = useCallback(async () => {
     try {
@@ -88,6 +91,12 @@ export default function DemoPage() {
   }, []);
 
   useEffect(() => { refreshLogs(); const iv = setInterval(refreshLogs, 8000); return () => clearInterval(iv); }, [refreshLogs]);
+
+  // auto-advance: scroll the next step into view as each completes
+  useEffect(() => {
+    if (done.s1 && !done.s2) step2Ref.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (done.s2) step3Ref.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [done]);
 
   const ensureAgent = async (): Promise<Creds> => {
     if (creds) return creds;
@@ -169,8 +178,9 @@ export default function DemoPage() {
         </div>
       </header>
 
-      {/* ============ STEP 1 ============ */}
-      <section className="demo-step">
+      {/* ============ STEPS 1+2 (side by side) ============ */}
+      <div className="demo-steps-grid">
+      <section className="demo-step" ref={step1Ref}>
         <div className="demo-step-head">
           <span className="demo-step-num">STEP 1</span>
           <h2>Normal Flow: HMAC-SHA256 &amp; Nonce Verified → Instant Certificate Issued</h2>
@@ -194,7 +204,7 @@ export default function DemoPage() {
       </section>
 
       {/* ============ STEP 2 ============ */}
-      <section className="demo-step">
+      <section className="demo-step" ref={step2Ref}>
         <div className="demo-step-head">
           <span className="demo-step-num warn">STEP 2</span>
           <h2>Guardrail Flow: Velocity Limit / Anomaly Detected During Challenge Window</h2>
@@ -214,9 +224,10 @@ export default function DemoPage() {
           </div>
         )}
       </section>
+      </div>
 
       {/* ============ STEP 3 ============ */}
-      <section className="demo-step">
+      <section className="demo-step" ref={step3Ref}>
         <div className="demo-step-head">
           <span className="demo-step-num chain">STEP 3</span>
           <h2>Live on Base Sepolia: Batch USDC Settlement ({SETTLEMENT.amount})</h2>

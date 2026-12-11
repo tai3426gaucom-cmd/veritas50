@@ -110,6 +110,8 @@ export default function Dashboard() {
   const [certs, setCerts] = useState<Cert[]>([]);
   const [logs, setLogs] = useState<Log[]>([]);
   const [chain, setChain] = useState<any>(null);
+  const [apiState, setApiState] = useState<"wait" | "ok" | "err">("wait");
+  const [apiMs, setApiMs] = useState<number | null>(null);
   const [msg, setMsg] = useState("");
   const [policyAgent, setPolicyAgent] = useState("");
   const [policyLimit, setPolicyLimit] = useState("");
@@ -167,6 +169,7 @@ export default function Dashboard() {
   }, [headers]);
 
   const refresh = useCallback(async () => {
+    const t0 = performance.now();
     try {
       const [a, al, c, l, v, f] = await Promise.all([
         get("/v1/parent/agents"), get("/v1/parent/alerts"),
@@ -176,7 +179,8 @@ export default function Dashboard() {
       const arr = (x: any) => (Array.isArray(x) ? x : []);
       setAgents(arr(a)); setAlerts(arr(al)); setCerts(arr(c)); setLogs(arr(l));
       setChain(v && typeof v === "object" ? v : null); setFlags(f && typeof f === "object" ? f : null);
-    } catch (e) { setMsg(t("apiConnErr") + ": " + String(e)); }
+      setApiState("ok"); setApiMs(Math.round(performance.now() - t0));
+    } catch (e) { setApiState("err"); setMsg(t("apiConnErr") + ": " + String(e)); }
   }, [get]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { refresh(); const iv = setInterval(refresh, 10000); return () => clearInterval(iv); }, [refresh]);
@@ -447,6 +451,10 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
       <main className="content">
         <div className="topbar">
           <span className="topbar-title">{t(TABS.find(n => n.id === tab)?.key ?? "tabHome")}</span>
+          <span className={`api-pill ${apiState}`} title={API}>
+            <span className="api-dot" />
+            {apiState === "ok" ? `${t("apiConnected")}${apiMs != null ? ` · ${apiMs}ms` : ""}` : apiState === "err" ? t("apiError") : t("apiConnecting")}
+          </span>
           <button className="connect-btn" onClick={() => setShowConnect(true)}>{t("connectIntegrate")}</button>
           <button className="theme-btn secondary" onClick={toggleTheme} aria-label="Toggle theme">
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
