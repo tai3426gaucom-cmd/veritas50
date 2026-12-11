@@ -23,6 +23,7 @@ function migrate(db: DB) {
       score         INTEGER NOT NULL DEFAULT 50,
       violations    INTEGER NOT NULL DEFAULT 0,
       status        TEXT NOT NULL DEFAULT 'active',   -- active | frozen | locked
+      wallet_address TEXT,                            -- payout wallet for on-chain settlement
       created_at    INTEGER NOT NULL
     );
 
@@ -52,7 +53,8 @@ function migrate(db: DB) {
       payee_norm           TEXT,                      -- normalized counterparty for wash-trade detection
       created_at            INTEGER NOT NULL,
       completed_at          INTEGER,
-      settled_at            INTEGER
+      settled_at            INTEGER,
+      chain_tx_hash         TEXT                       -- on-chain batchSettle tx that paid this cert
     );
     CREATE INDEX IF NOT EXISTS idx_cert_agent ON certificates(agent_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_cert_status ON certificates(status);
@@ -135,6 +137,13 @@ function migrate(db: DB) {
   }
   if (!cols.some((c) => c.name === "payee_norm")) {
     db.exec("ALTER TABLE certificates ADD COLUMN payee_norm TEXT");
+  }
+  if (!cols.some((c) => c.name === "chain_tx_hash")) {
+    db.exec("ALTER TABLE certificates ADD COLUMN chain_tx_hash TEXT");
+  }
+  const agentCols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
+  if (!agentCols.some((c) => c.name === "wallet_address")) {
+    db.exec("ALTER TABLE agents ADD COLUMN wallet_address TEXT");
   }
   // backfill trace ids for pre-existing certificates
   db.exec("UPDATE certificates SET trace_id = 'trc_' || substr(id, 6) WHERE trace_id IS NULL");

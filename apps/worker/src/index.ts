@@ -26,6 +26,7 @@ export interface Env {
 interface AgentRow {
   id: string; parent_id: string | null; name: string; hmac_secret: string;
   score: number; violations: number; status: string; created_at: number;
+  wallet_address?: string | null;
 }
 interface CertRow {
   id: string; agent_id: string; parent_id: string | null;
@@ -35,6 +36,7 @@ interface CertRow {
   payment_fee_micro_usdc: number;
   strict_audit: number; trace_id: string | null;
   payee_norm?: string | null;
+  chain_tx_hash?: string | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -476,8 +478,8 @@ app.post("/v1/agents/register", async (c) => {
   const id = newId("agt");
   const secret = randomSecret();
   const initialScore = await initialScoreFor(db, parentId);
-  await db.prepare("INSERT INTO agents (id, parent_id, name, hmac_secret, score, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(id, parentId, name, secret, initialScore, nowSec()).run();
+  await db.prepare("INSERT INTO agents (id, parent_id, name, hmac_secret, score, wallet_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, parentId, name, secret, initialScore, wallet_address ?? null, nowSec()).run();
   await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
   return c.json({ agent_id: id, hmac_secret: secret, score: initialScore, tier: tierOf(initialScore) }, 201);
 });
@@ -810,6 +812,58 @@ app.get("/v1/settlement/queue", async (c) => {
 app.post("/v1/audit/run", async (c) => {
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   return c.json(await runAudit(c.env.DB));
+});
+
+// ---------- on-chain settlement bridge ----------
+// Certificates cleared by runAudit (settled_at set) still need the actual
+// USDC payout, which only the operator EOA can trigger on VeritasEscrow.
+// chain-queue lists audit-cleared certs not yet recorded as chain-settled;
+// contracts/scripts/settle-batch.ts registers + batchSettle()s them, then
+// reports the tx hash via chain-settled.
+app.get("/v1/settlement/chain-queue", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const db = c.env.DB;
+  const { results } = await db.prepare(
+    `SELECT c.id, c.agent_id, c.parent_id, c.amount_micro_usdc, c.job_type,
+            c.strict_audit, c.trace_id, c.payee_norm, c.created_at, c.settled_at,
+            a.name AS agent_name, a.wallet_address AS agent_wallet_address
+     FROM certificates c LEFT JOIN agents a ON a.id = c.agent_id
+     WHERE c.status = 'completed' AND c.settled_at IS NOT NULL AND c.chain_tx_hash IS NULL
+     ORDER BY c.created_at`
+  ).all<Record<string, unknown>>();
+  const certificates = [];
+  for (const r of results) {
+    const payeeNorm = typeof r.payee_norm === "string" ? r.payee_norm : null;
+    const payeeAgent = payeeNorm ? await findAgentByPayee(db, payeeNorm) : null;
+    certificates.push({ ...r, payee_wallet_address: payeeAgent?.wallet_address ?? null });
+  }
+  return c.json({ count: certificates.length, certificates });
+});
+
+app.post("/v1/settlement/chain-settled", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const db = c.env.DB;
+  const { certificate_ids, tx_hash, chain_id } = await c.req.json().catch(() => ({}));
+  if (!Array.isArray(certificate_ids) || certificate_ids.length === 0)
+    return c.json({ error: "certificate_ids (non-empty array) required" }, 400);
+  if (!tx_hash || typeof tx_hash !== "string")
+    return c.json({ error: "tx_hash required" }, 400);
+  const recorded: string[] = [];
+  for (const id of certificate_ids) {
+    if (typeof id !== "string") continue;
+    const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(id).first<CertRow>();
+    if (!cert) continue;
+    await db.prepare("UPDATE certificates SET chain_tx_hash = ? WHERE id = ?").bind(tx_hash, cert.id).run();
+    await appendLog(db, {
+      agentId: cert.agent_id, parentId: cert.parent_id, kind: "fund_movement", refId: cert.id,
+      payload: {
+        trace_id: cert.trace_id ?? null, tx_hash, chain_id: chain_id ?? null,
+        amount_micro_usdc: cert.amount_micro_usdc, stage: "batch_settle",
+      },
+    });
+    recorded.push(cert.id);
+  }
+  return c.json({ ok: true, recorded: recorded.length, tx_hash });
 });
 
 // ---------- parent endpoints ----------

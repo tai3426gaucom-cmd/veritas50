@@ -160,6 +160,32 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 
 **🧪 Base Sepolia デプロイ済み**: [`0xBF213D428b18B61CE970771959B6DA64b08E85A6`](https://sepolia.basescan.org/address/0xBF213D428b18B61CE970771959B6DA64b08E85A6)（deployer: `0x676594D2eAabA6CdB16A1567a898903b564eb72C`、テスト専用・公開アドレス。USDC=`0x036CbD...CF7e`）
 
+#### オンチェーン清算ブリッジ（`contracts/scripts/settle-batch.ts`）
+
+API側は証明書の発行・監査・清算キューまでを管理し、実際のUSDC送金は**オペレーターEOAだけが実行**する設計。`settle-batch.ts` がこの橋渡しを自動化する：
+
+1. `GET /v1/settlement/chain-queue`（parent token）で監査クリア済み・未チェーン清算の証明書を取得
+2. 各証明書の受取アドレスを解決（`payee` が `0x` アドレス → そのまま、エージェント名/ID → 登録時の `wallet_address`、どちらも不可ならスキップ）
+3. `registerCertificate`（未登録分）→ エスクローのUSDC残高が不足なら deployer から自動 `fund()`
+4. `batchSettle`（デフォルト20件/tx、`strict_audit` 証明書には `STRICT_AUDIT_FEE_BPS` の監査手数料）
+5. `POST /v1/settlement/chain-settled`（master token）で tx_hash を証拠トレイルへ記録 → 証明書は `chain_tx_hash` 付きでキューから外れる
+
+```bash
+# Base Sepolia（要: デプロイ用 PRIVATE_KEY + エスクロー残高分のテストUSDC）
+ESCROW_ADDRESS=0xBF21...85A6 PRIVATE_KEY=0x... \
+  VERITAS50_API_URL=https://api.veritas50.dev \
+  VERITAS_PARENT_TOKEN=... VERITAS_MASTER_TOKEN=... \
+  npm run settle:baseSepolia -w contracts
+
+# ローカルE2E（hardhat node + MockUSDC）
+npx hardhat node &                                   # contracts/ で
+npx hardhat run scripts/local-setup.ts --network localhost
+ESCROW_ADDRESS=0x... MOCK_USDC_ADDRESS=0x... PRIVATE_KEY=0xac0974...ff80 \
+  npm run settle:local -w contracts                  # DRY_RUN=1 で事前確認可
+```
+
+**注意**: オンチェーン清算の対象は `payee` が `0x` アドレス、または `wallet_address` 登録済みエージェントの証明書のみ。`"vendor-corp"` のような非アドレス payee はスキップされキューに残る。
+
 ### Step 4: 親AI管理画面（`apps/web`, Next.js 15）
 
 `http://localhost:3000` のダッシュボード: エージェント一覧（スコア・区分バッジ・違反数・状態）、支払上限＆ホワイトリスト設定、アラート確認・既読、フリーズ証明書の承認/却下、証明書一覧、改ざん不可監査ログ閲覧、ハッシュチェーン検証、監査手動実行、**手数料ルール表示（決済1.5%＋API従量課金）と評価パネルの利用明細**。10秒ごと自動更新。`output: "export"` で `out/` に静的エクスポート → **Cloudflare Pages 配信可能**。
@@ -189,6 +215,8 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 | GET | `/v1/parent/*` | parent token | 管理系（agents/alerts/certificates/policies/audit） |
 | POST | `/v1/audit/run` | parent token | 時差監査②＋SLA sweeper |
 | GET | `/v1/settlement/queue` | parent token | バッチ清算キュー（手数料集計付き） |
+| GET | `/v1/settlement/chain-queue` | parent token | 監査クリア済み・オンチェーン未清算の証明書（payeeアドレス解決付き） |
+| POST | `/v1/settlement/chain-settled` | master token | バッチ清算tx_hashを証拠トレイルへ記録 |
 | GET | `/v1/parent/traces/:id` `/v1/parent/traces?q=` | parent token | 証拠トレース：タイムライン＋封印済み証拠パッケージ／検索 |
 | POST | `/v1/admin/blacklist` `/v1/admin/fund-movements` | master token | ブラックリスト連鎖／清算後資金移動の証拠記録 |
 

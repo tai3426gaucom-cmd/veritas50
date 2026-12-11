@@ -448,3 +448,50 @@ test("evidence trail: trace_id links request→issue→audit→settlement→fund
   const found = await api("GET", `/v1/parent/traces?q=${encodeURIComponent("0xDDDD...0004")}`, { parent: true });
   assert.ok(found.json.some((c: any) => c.certificate_id === certId || c.trace_id === traceId));
 });
+
+test("on-chain settlement bridge: wallet stored, chain-queue lists audit-cleared certs, chain-settled records tx", async () => {
+  // payee agent carrying a payout wallet
+  const payeeReg = await api("POST", "/v1/agents/register", {
+    body: { name: "chain-payee", wallet_address: "0x1111111111111111111111111111111111111111" },
+  });
+  assert.equal(payeeReg.status, 201);
+  const agents = await api("GET", "/v1/parent/agents", { parent: true });
+  const payeeAgent = agents.json.find((a: any) => a.name === "chain-payee");
+  assert.equal(payeeAgent.wallet_address, "0x1111111111111111111111111111111111111111");
+
+  const payer = await register("chain-payer");
+  const req = await api("POST", "/v1/payments/request", {
+    agentId: payer.agent_id, secret: payer.hmac_secret,
+    body: { amount_micro_usdc: 5_000_000, job_type: "medium", payee: "chain-payee", parent_instruction_hash: "ih_chain" },
+  });
+  assert.equal(req.status, 201);
+  const certId = req.json.certificate_id;
+  await api("POST", `/v1/payments/${certId}/complete`, {
+    agentId: payer.agent_id, secret: payer.hmac_secret,
+    body: { instruction_hash_echo: "ih_chain", result: {} },
+  });
+  await api("POST", "/v1/audit/run", { parent: true });
+
+  // chain-queue is parent-token only
+  assert.equal((await api("GET", "/v1/settlement/chain-queue")).status, 401);
+  const q = await api("GET", "/v1/settlement/chain-queue", { parent: true });
+  assert.equal(q.status, 200);
+  const entry = q.json.certificates.find((c: any) => c.id === certId);
+  assert.ok(entry, "audit-cleared cert must appear in chain-queue");
+  assert.equal(entry.payee_wallet_address, "0x1111111111111111111111111111111111111111");
+
+  // chain-settled is master-token only, then the cert leaves the queue
+  const noAuth = await fetch(base + "/v1/settlement/chain-settled", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ certificate_ids: [certId], tx_hash: "0xnope" }),
+  });
+  assert.equal(noAuth.status, 401);
+  const rec = await fetch(base + "/v1/settlement/chain-settled", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-veritas-master-token": "dev-master-token" },
+    body: JSON.stringify({ certificate_ids: [certId], tx_hash: "0xdeadbeef", chain_id: 84532 }),
+  });
+  assert.equal(rec.status, 200);
+  const q2 = await api("GET", "/v1/settlement/chain-queue", { parent: true });
+  assert.ok(!q2.json.certificates.some((c: any) => c.id === certId), "chain-settled cert must leave the queue");
+});

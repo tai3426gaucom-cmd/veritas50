@@ -6,7 +6,10 @@
     "compile": "hardhat compile",
     "test": "hardhat test",
     "deploy:baseSepolia": "hardhat run scripts/deploy.ts --network baseSepolia",
-    "deploy:base": "hardhat run scripts/deploy.ts --network base"
+    "deploy:base": "hardhat run scripts/deploy.ts --network base",
+    "settle:baseSepolia": "hardhat run scripts/settle-batch.ts --network baseSepolia",
+    "settle:base": "hardhat run scripts/settle-batch.ts --network base",
+    "settle:local": "hardhat run scripts/settle-batch.ts --network localhost"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",

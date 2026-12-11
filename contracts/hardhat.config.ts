@@ -9,6 +9,11 @@ const config: HardhatUserConfig = {
   solidity: "0.8.24",
   networks: {
     hardhat: {},
+    // Persistent local node: `npx hardhat node` then --network localhost
+    localhost: {
+      url: "http://127.0.0.1:8545",
+      chainId: 31337,
+    },
     // Base Sepolia testnet — USDC: 0x036CbD53842c5426634e7929541eC2318f3dCF7e
     baseSepolia: {
       url: "https://sepolia.base.org",
