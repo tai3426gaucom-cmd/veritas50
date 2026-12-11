@@ -72,6 +72,9 @@ export default function DemoPage() {
   const [creds, setCreds] = useState<Creds | null>(null);
   const [agentName] = useState(`demo-agent-${Math.random().toString(36).slice(2, 8)}`);
   const [busy, setBusy] = useState<"" | "s1" | "s2">("");
+  const [s1Stage, setS1Stage] = useState("");
+  const [s2Progress, setS2Progress] = useState(0);
+  const [done, setDone] = useState({ s1: false, s2: false });
   const [s1Result, setS1Result] = useState<any>(null);
   const [s2Result, setS2Result] = useState<any>(null);
   const [logs, setLogs] = useState<LogRow[]>([]);
@@ -100,9 +103,10 @@ export default function DemoPage() {
 
   // ---------- Step 1: normal flow ----------
   const runNormal = async () => {
-    setBusy("s1"); setS1Result(null);
+    setBusy("s1"); setS1Result(null); setS1Stage("registering agent…");
     try {
       const c = await ensureAgent();
+      setS1Stage("signing HMAC-SHA256 request…");
       const instructionHash = await sha256hex(`parent-order|${agentName}|demo`);
       const body = {
         amount_micro_usdc: 2_500_000, job_type: "medium",
@@ -111,12 +115,15 @@ export default function DemoPage() {
         parent_instruction_hash: instructionHash,
       };
       const req = await signedPost("/v1/payments/request", body, c);
+      setS1Stage(req.status === 201 ? "certificate issued ✓ — completing…" : `rejected (${req.status})`);
       let completed: any = null;
       if (req.status === 201) {
         completed = await signedPost(`/v1/payments/${req.json.certificate_id}/complete`,
           { instruction_hash_echo: instructionHash, result: { delivered: true } }, c);
       }
       setS1Result({ request: req, completed });
+      setDone((d) => ({ ...d, s1: true }));
+      setS1Stage("");
       setTimeout(refreshLogs, 800);
     } finally { setBusy(""); }
   };
@@ -128,6 +135,7 @@ export default function DemoPage() {
       const c = await ensureAgent();
       const results: { status: number; state?: string; reason?: string }[] = [];
       for (let i = 0; i < 15; i++) {
+        setS2Progress(i + 1);
         const r = await signedPost("/v1/payments/request", {
           amount_micro_usdc: 100_000, job_type: "light",
           payee: "0xDemoVelocityGuardTarget0000000000000001",
@@ -137,6 +145,8 @@ export default function DemoPage() {
       }
       const frozen = results.filter((r) => r.state === "frozen" || r.status === 202);
       setS2Result({ total: results.length, frozen: frozen.length, last: results[results.length - 1] });
+      setDone((d) => ({ ...d, s2: true }));
+      setS2Progress(0);
       setTimeout(refreshLogs, 1200);
     } finally { setBusy(""); }
   };
@@ -150,6 +160,13 @@ export default function DemoPage() {
         <div className="demo-badge">BASE GRANT DEMO</div>
         <h1>Veritas50: Non-Custodial Payment Guardrails for AI Agents</h1>
         <p className="demo-sub">No private keys exposed. Instant payment certificates + delayed Base settlement.</p>
+        <div className="demo-progress">
+          <span className={`demo-pstep ${done.s1 ? "done" : ""}`}>1 · Certificate</span>
+          <span className="demo-parrow">→</span>
+          <span className={`demo-pstep ${done.s2 ? "done" : ""}`}>2 · Guardrail</span>
+          <span className="demo-parrow">→</span>
+          <span className="demo-pstep live">3 · Base Sepolia</span>
+        </div>
       </header>
 
       {/* ============ STEP 1 ============ */}
@@ -160,7 +177,7 @@ export default function DemoPage() {
           <p>Agents keep working immediately while tamper-evident logs record every step.</p>
         </div>
         <button className="demo-btn" onClick={runNormal} disabled={busy !== ""}>
-          {busy === "s1" ? "Sending signed request…" : "▶ Send Signed Payment Request ($2.50 USDC)"}
+          {busy === "s1" ? `Running… ${s1Stage}` : done.s1 ? "✓ Step 1 complete — run again" : "▶ Send Signed Payment Request ($2.50 USDC)"}
         </button>
         {s1Result && (
           <div className="demo-result ok">
@@ -184,7 +201,7 @@ export default function DemoPage() {
           <p>Settlement freezes before payout — stopping bad transactions before funds move.</p>
         </div>
         <button className="demo-btn danger" onClick={runGuardrail} disabled={busy !== ""}>
-          {busy === "s2" ? "Firing 15 requests…" : "▶ Trigger Velocity Guard (15 rapid requests)"}
+          {busy === "s2" ? `Firing burst… ${s2Progress}/15` : done.s2 ? "✓ Step 2 complete — run again" : "▶ Trigger Velocity Guard (15 rapid requests)"}
         </button>
         {s2Result && (
           <div className="demo-result bad">
@@ -234,6 +251,12 @@ export default function DemoPage() {
           ))}
           {logs.length === 0 && <div className="muted">waiting for events…</div>}
         </div>
+      </section>
+
+      {/* ============ CTA → main console ============ */}
+      <section className="demo-cta">
+        <p className="demo-cta-text">All three guardrails verified live. Continue to the operator console for the full dashboard, agents &amp; audit views.</p>
+        <a className="demo-btn" href="/">Open Operator Console →</a>
       </section>
 
       <footer className="demo-foot">Veritas50 · Non-custodial payment guarantee &amp; credit scoring for AI agents · Base</footer>
