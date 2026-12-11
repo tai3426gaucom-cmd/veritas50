@@ -224,17 +224,11 @@ async function recordViolation(db: D1Database, agent: AgentRow, refId: string, r
     payload: { reason, score: res.newScore, delta: res.newScore - agent.score } });
 
   if (res.cascades) {
-    const { results: family } = await db.prepare(
-      "SELECT id, score FROM agents WHERE id = ? OR parent_id = ?"
-    ).bind(agent.parent_id ?? "", agent.parent_id ?? "").all<{ id: string; score: number }>();
-    for (const m of family) {
-      if (m.id === agent.id) continue;
-      const dropped = Math.max(1, m.score - 10);
-      await setScore(db, m.id, dropped, "violation_cascade", refId, { delta: dropped - m.score, reason: `連座（${agent.id}が44点以下へ転落）` });
-      await alert(db, m.id, agent.parent_id, "score_drop", `連座スコア低下: ${m.score} → ${dropped} (cause: ${agent.id})`, webhookUrl);
-    }
-    // No account freeze: score <= 44 already yields the public "High Risk"
-    // rank and blocks new issuance via the restricted-tier check.
+    // Relations are evidence for investigation, not automatic penalties.
+    await db.prepare(
+      "INSERT INTO investigations (id, subject_type, subject_id, stage, reason, created_at) VALUES (?, 'agent', ?, 'warning', ?, ?)"
+    ).bind(newId("inv"), agent.id, `score<=44 after violation (${reason})`, nowSec()).run();
+    // No account freeze: score <= 44 yields the public "High Risk" rank.
   }
 }
 
@@ -303,6 +297,35 @@ async function runAudit(db: D1Database, webhookUrl?: string) {
       } else {
         await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_pass", refId: c.id,
           payload: { stage: c.strict_audit ? "settlement_strict" : "settlement", trace_id: c.trace_id ?? null } });
+        // Reputation is awarded ONLY at settlement audit pass — completion
+        // reports, disputes and rejected certs never earn points.
+        const agent = await getAgent(db, c.agent_id);
+        if (agent) {
+          const linked = !!agent.parent_id;
+          let washTrade = false;
+          let washReason: string | null = null;
+          if (c.payee_norm) {
+            const payeeAgent = await findAgentByPayee(db, c.payee_norm);
+            if (payeeAgent?.parent_id && agent.parent_id && payeeAgent.parent_id === agent.parent_id) {
+              washTrade = true; washReason = "same_parent_counterparty";
+            } else {
+              const prev = await db.prepare(
+                "SELECT 1 AS x FROM certificates WHERE agent_id = ? AND payee_norm = ? AND id != ? AND status = 'completed' AND completed_at > ? LIMIT 1"
+              ).bind(agent.id, c.payee_norm, c.id, nowSec() - 7 * 86400).first();
+              if (prev) { washTrade = true; washReason = "same_pair_7d"; }
+            }
+          }
+          const gainedToday = await gainedScoreLast24h(db, agent.id);
+          const rawBonus = washTrade ? 0 : baseCompletionBonus(linked, c.amount_micro_usdc);
+          const bonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
+          const cap = scoreCapFor(linked);
+          const newScore = Math.min(cap, agent.score + bonus);
+          const delta = Math.round((newScore - agent.score) * 100) / 100;
+          if (delta > 0)
+            await setScore(db, agent.id, newScore, "score_change", c.id, {
+              delta, reason: washTrade ? `清算確定（${washReason}のため加点なし）` : "清算確定・時間差監査パス",
+            });
+        }
       }
     }
   }
@@ -446,8 +469,9 @@ async function isGuaranteeEnabled(db: D1Database): Promise<boolean> {
 }
 
 function requireMaster(c: any): boolean {
-  const token = c.env.MASTER_TOKEN ?? "dev-master-token";
-  if (c.req.header("x-veritas-master-token") !== token) {
+  // Fail closed: MASTER_TOKEN secret must be set — never accept a default.
+  const token = c.env.MASTER_TOKEN;
+  if (!token || c.req.header("x-veritas-master-token") !== token) {
     c.json({ error: "invalid master token" }, 401);
     return false;
   }
@@ -455,8 +479,9 @@ function requireMaster(c: any): boolean {
 }
 
 function requireParent(c: any): boolean {
-  const token = c.env.PARENT_TOKEN ?? "dev-parent-token";
-  if (c.req.header("x-veritas-parent-token") !== token) {
+  // Fail closed: no dev-token fallback — PARENT_TOKEN secret must be set.
+  const token = c.env.PARENT_TOKEN;
+  if (!token || c.req.header("x-veritas-parent-token") !== token) {
     c.json({ error: "invalid parent token" }, 401);
     return false;
   }
@@ -480,7 +505,7 @@ app.get("/v1/agents/:id/score", async (c) => {
 
 app.post("/v1/agents/register", async (c) => {
   const db = c.env.DB;
-  const { name, parent_agent_id, endpoint, wallet_address } = await c.req.json().catch(() => ({}));
+  const { name, parent_agent_id, endpoint, wallet_address, developer_id, agent_version, model_hash, pubkey } = await c.req.json().catch(() => ({}));
   if (!name || typeof name !== "string") return c.json({ error: "name required" }, 400);
   let parentId: string | null = null;
   if (parent_agent_id) {
@@ -488,12 +513,22 @@ app.post("/v1/agents/register", async (c) => {
     if (!p) return c.json({ error: "parent_agent_id not found" }, 400);
     parentId = p.id;
   }
+  // developer_id must reference a registered developer entity (anti-reset link)
+  if (developer_id) {
+    const dev = await db.prepare("SELECT id FROM entities WHERE id = ? AND kind = 'developer'").bind(developer_id).first();
+    if (!dev) return c.json({ error: "developer_id not found (register via /v1/entities first)" }, 400);
+  }
   const id = newId("agt");
   const secret = randomSecret();
   const initialScore = await initialScoreFor(db, parentId);
-  await db.prepare("INSERT INTO agents (id, parent_id, name, hmac_secret, score, wallet_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(id, parentId, name, secret, initialScore, wallet_address ?? null, nowSec()).run();
-  await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
+  await db.prepare("INSERT INTO agents (id, parent_id, name, hmac_secret, score, wallet_address, developer_id, agent_version, model_hash, pubkey, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, parentId, name, secret, initialScore, wallet_address ?? null,
+      developer_id ?? null, agent_version ?? null, model_hash ?? null, pubkey ?? null, nowSec()).run();
+  if (developer_id) {
+    await db.prepare("INSERT INTO agent_relations (src_id, dst_id, kind, valid_from, created_at) VALUES (?, ?, 'created_by', ?, ?)")
+      .bind(id, developer_id, nowSec(), nowSec()).run();
+  }
+  await appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null, developer_id: developer_id ?? null, agent_version: agent_version ?? null, model_hash: model_hash ?? null } });
   return c.json({ agent_id: id, hmac_secret: secret, score: initialScore, tier: tierOf(initialScore) }, 201);
 });
 
@@ -792,14 +827,12 @@ app.post("/v1/payments/:id/complete", async (c) => {
   const gainedToday = await gainedScoreLast24h(db, agent.id);
   const rawBonus = washTrade ? 0 : baseCompletionBonus(linked, cert.amount_micro_usdc);
   const bonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
-  const cap = scoreCapFor(linked);
-  const newScore = Math.min(cap, agent.score + bonus);
-  const delta = Math.round((newScore - agent.score) * 100) / 100;
-  await setScore(db, agent.id, newScore, "score_change", cert.id, {
-    delta, reason: washTrade ? `正常完了（${washReason}のため加点なし）` : "正常完了・時間差監査パス",
-  });
+  // Reputation is NOT awarded on the completion report alone — only the
+  // pending bonus is shown; it is applied at settlement-time audit (runAudit).
+  const pendingBonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
 
-  return c.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash, score_bonus: delta });
+  return c.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash,
+    score_bonus: 0, pending_score_bonus: pendingBonus, reputation_status: "pending_settlement_audit" });
 });
 
 // ---------- dispute: stop settlement during the grace window ----------
@@ -844,6 +877,130 @@ app.get("/v1/payments/:id", async (c) => {
   if (!cert || (cert.agent_id !== agent.id && cert.parent_id !== agent.id))
     return c.json({ error: "not found" }, 404);
   return c.json(cert);
+});
+
+// ---------- trust graph: entities / relations / investigations / cert ledger ----------
+
+app.post("/v1/entities", async (c) => {
+  const db = c.env.DB;
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { kind, name, meta } = await c.req.json().catch(() => ({}));
+  if (!["developer", "operator"].includes(kind) || typeof name !== "string" || !name)
+    return c.json({ error: "kind (developer|operator) and name required" }, 400);
+  const id = newId("ent");
+  await db.prepare("INSERT INTO entities (id, kind, name, meta, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(id, kind, name, meta ? JSON.stringify(meta) : null, nowSec()).run();
+  return c.json({ entity_id: id, kind, name }, 201);
+});
+
+app.get("/v1/entities", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { results } = await c.env.DB.prepare("SELECT id, kind, name, meta, created_at FROM entities ORDER BY created_at DESC").all();
+  return c.json(results);
+});
+
+const REL_KINDS = ["created_by", "managed_by", "parent_of", "delegated_to", "traded_with"];
+app.post("/v1/relations", async (c) => {
+  const db = c.env.DB;
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { src_id, dst_id, kind, evidence_ref, valid_to } = await c.req.json().catch(() => ({}));
+  if (!src_id || !dst_id || !REL_KINDS.includes(kind))
+    return c.json({ error: `src_id, dst_id and kind (${REL_KINDS.join("|")}) required` }, 400);
+  const t = nowSec();
+  const r = await db.prepare(
+    "INSERT INTO agent_relations (src_id, dst_id, kind, valid_from, valid_to, evidence_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).bind(src_id, dst_id, kind, t, valid_to ?? null, evidence_ref ?? null, t).run();
+  return c.json({ relation_id: r.meta.last_row_id, src_id, dst_id, kind }, 201);
+});
+
+app.get("/v1/agents/:id/relations", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { results } = await c.env.DB.prepare(
+    "SELECT * FROM agent_relations WHERE src_id = ? OR dst_id = ? ORDER BY created_at DESC"
+  ).bind(c.req.param("id"), c.req.param("id")).all();
+  return c.json(results);
+});
+
+app.post("/v1/investigations", async (c) => {
+  const db = c.env.DB;
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const { subject_type, subject_id, stage, reason, evidence } = await c.req.json().catch(() => ({}));
+  if (!["agent", "entity", "certificate"].includes(subject_type) || !subject_id)
+    return c.json({ error: "subject_type (agent|entity|certificate) and subject_id required" }, 400);
+  if (!["warning", "hold", "confirmed"].includes(stage))
+    return c.json({ error: "stage must be warning|hold|confirmed" }, 400);
+  const id = newId("inv");
+  const t = nowSec();
+  await db.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, subject_type, subject_id, stage, reason ?? null, evidence ? JSON.stringify(evidence) : null, t).run();
+  // confirmed disposition only on evidence — never on suspicion alone
+  if (stage === "confirmed") {
+    if (subject_type === "certificate") {
+      await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").bind(subject_id).run();
+    } else if (subject_type === "agent") {
+      const ag = await getAgent(db, subject_id);
+      if (ag) {
+        const ns = Math.min(ag.score, 40);
+        await setScore(db, ag.id, ns, "investigation", undefined, { delta: ns - ag.score, reason: reason ?? "investigation confirmed" });
+      }
+    }
+  }
+  await appendLog(db, { agentId: "system", kind: "investigation", refId: subject_id,
+    payload: { investigation_id: id, subject_type, stage, reason: reason ?? null } });
+  return c.json({ investigation_id: id, stage }, 201);
+});
+
+app.get("/v1/investigations", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { results } = await c.env.DB.prepare("SELECT * FROM investigations ORDER BY created_at DESC LIMIT 200").all();
+  return c.json(results);
+});
+
+// ---- internal ledger: allocatable value of inspection-pending certs ----
+const certAvailable = async (db: D1Database, certId: string): Promise<{ cert: CertRow; allocated: number; available: number } | { error: string }> => {
+  const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(certId).first<CertRow>();
+  if (!cert) return { error: "certificate not found" };
+  const alloc = await db.prepare(
+    "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL"
+  ).bind(certId).first<{ s: number }>();
+  const allocated = alloc?.s ?? 0;
+  return { cert, allocated, available: cert.amount_micro_usdc - allocated };
+};
+
+app.post("/v1/certificates/:id/allocate", async (c) => {
+  const db = c.env.DB;
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const { amount_micro_usdc, to_ref, alloc_key, from_agent } = await c.req.json().catch(() => ({}));
+  if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0 || !to_ref || !alloc_key)
+    return c.json({ error: "amount_micro_usdc, to_ref and alloc_key required" }, 400);
+  const v = await certAvailable(db, c.req.param("id"));
+  if (!("cert" in v)) return c.json({ error: v.error }, 404);
+  const { cert } = v;
+  if (cert.status !== "completed" || cert.settled_at !== null)
+    return c.json({ error: `certificate not in allocatable state (${cert.status})` }, 409);
+  // idempotent replay: same alloc_key returns the existing allocation
+  const existing = await db.prepare("SELECT * FROM cert_allocations WHERE cert_id = ? AND alloc_key = ?")
+    .bind(cert.id, alloc_key).first();
+  if (existing) return c.json({ ok: true, idempotent: true, allocation: existing, available_micro_usdc: v.available });
+  if (amount_micro_usdc > v.available)
+    return c.json({ error: `insufficient allocatable value (${v.available} available)` }, 409);
+  const id = newId("alc");
+  await db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, nowSec()).run();
+  await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "allocate", refId: cert.id,
+    payload: { allocation_id: id, amount_micro_usdc, to_ref: maskPayee(to_ref), alloc_key } });
+  return c.json({ ok: true, allocation_id: id, allocated_micro_usdc: amount_micro_usdc,
+    available_micro_usdc: v.available - amount_micro_usdc }, 201);
+});
+
+app.get("/v1/certificates/:id/balance", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const v = await certAvailable(c.env.DB, c.req.param("id"));
+  if (!("cert" in v)) return c.json({ error: v.error }, 404);
+  const { results } = await c.env.DB.prepare("SELECT * FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL ORDER BY created_at")
+    .bind(c.req.param("id")).all();
+  return c.json({ certificate_id: c.req.param("id"), status: v.cert.status, amount_micro_usdc: v.cert.amount_micro_usdc,
+    allocated_micro_usdc: v.allocated, available_micro_usdc: v.available, allocations: results });
 });
 
 // ---------- LI.FI cross-chain deposit quote (fee rules) ----------

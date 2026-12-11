@@ -198,16 +198,11 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "violation", refId, payload: { reason, score: res.newScore, delta: res.newScore - agent.score } });
 
     if (res.cascades) {
-      // propagate to parent + sibling AIs (連帯責任)
-      const family = db.prepare(
-        `SELECT id, score FROM agents WHERE id = ? OR parent_id = ?`
-      ).all(agent.parent_id ?? "", agent.parent_id ?? "") as Array<{ id: string; score: number }>;
-      for (const m of family) {
-        if (m.id === agent.id) continue;
-        const dropped = Math.max(1, m.score - 10);
-        setScore(m.id, dropped, "violation_cascade", refId, { delta: dropped - m.score, reason: `連座（${agent.id}が44点以下へ転落）` });
-        alert(m.id, agent.parent_id, "score_drop", `連座スコア低下: ${m.score} → ${dropped} (cause: ${agent.id})`);
-      }
+      // Relations are evidence for investigation, not automatic penalties:
+      // flag the agent for review instead of deducting family scores.
+      db.prepare(
+        "INSERT INTO investigations (id, subject_type, subject_id, stage, reason, created_at) VALUES (?, 'agent', ?, 'warning', ?, ?)"
+      ).run(newId("inv"), agent.id, `score<=44 after violation (${reason})`, now());
       // No account freeze: score <= 44 yields the public "High Risk" rank
       // and blocks new issuance via the restricted-tier check.
     }
@@ -317,7 +312,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   // ---------- agent self-service (signed) ----------
 
   app.post("/v1/agents/register", (req, res) => {
-    const { name, parent_agent_id, endpoint, wallet_address } = req.body ?? {};
+    const { name, parent_agent_id, endpoint, wallet_address, developer_id, agent_version, model_hash, pubkey } = req.body ?? {};
     if (!name || typeof name !== "string") return res.status(400).json({ error: "name required" });
     let parentId: string | null = null;
     if (parent_agent_id) {
@@ -325,13 +320,24 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       if (!p) return res.status(400).json({ error: "parent_agent_id not found" });
       parentId = p.id;
     }
+    // developer_id must reference a registered developer entity (anti-reset link)
+    if (developer_id) {
+      const dev = db.prepare("SELECT id FROM entities WHERE id = ? AND kind = 'developer'").get(developer_id);
+      if (!dev) return res.status(400).json({ error: "developer_id not found (register via /v1/entities first)" });
+    }
     const id = newId("agt");
     const secret = randomSecret();
     const initialScore = initialScoreFor(parentId);
     db.prepare(
-      "INSERT INTO agents (id, parent_id, name, hmac_secret, score, wallet_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).run(id, parentId, name, secret, initialScore, wallet_address ?? null, now());
-    appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null } });
+      "INSERT INTO agents (id, parent_id, name, hmac_secret, score, wallet_address, developer_id, agent_version, model_hash, pubkey, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(id, parentId, name, secret, initialScore, wallet_address ?? null,
+      developer_id ?? null, agent_version ?? null, model_hash ?? null, pubkey ?? null, now());
+    if (developer_id) {
+      db.prepare(
+        "INSERT INTO agent_relations (src_id, dst_id, kind, valid_from, created_at) VALUES (?, ?, 'created_by', ?, ?)"
+      ).run(id, developer_id, now(), now());
+    }
+    appendLog(db, { agentId: id, parentId, kind: "register", payload: { name, endpoint: endpoint ?? null, wallet_address: wallet_address ?? null, developer_id: developer_id ?? null, agent_version: agent_version ?? null, model_hash: model_hash ?? null } });
     res.status(201).json({ agent_id: id, hmac_secret: secret, score: initialScore, tier: tierOf(initialScore) });
   });
 
@@ -622,9 +628,9 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       payload: { execution_hash: executionHash, result_hash: sha256Hex(JSON.stringify(result ?? {})), trace_id: cert.trace_id ?? null } });
 
     // Time-diff audit #2 (settlement-time re-check happens in /v1/audit/run before batch settle).
-    // Reputation growth: proportional bonus, daily cap, standalone score cap,
-    // and wash-trade zeroing (same-parent counterparty or same pair completed
-    // within the last 7 days still settles but earns no points).
+    // Reputation is NOT awarded on the completion report alone. The bonus is
+    // computed here for display but only applied at settlement-time audit
+    // (runAudit → audit_pass), after the dispute window has closed.
     const linked = !!agent.parent_id;
     let washTrade = false;
     let washReason: string | null = null;
@@ -641,15 +647,10 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     }
     const gainedToday = gainedScoreLast24h(agent.id);
     const rawBonus = washTrade ? 0 : baseCompletionBonus(linked, cert.amount_micro_usdc);
-    const bonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
-    const cap = scoreCapFor(linked);
-    const newScore = Math.min(cap, agent.score + bonus);
-    const delta = Math.round((newScore - agent.score) * 100) / 100;
-    setScore(agent.id, newScore, "score_change", cert.id, {
-      delta, reason: washTrade ? `正常完了（${washReason}のため加点なし）` : "正常完了・時間差監査パス",
-    });
+    const pendingBonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
 
-    res.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash, score_bonus: delta });
+    res.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash,
+      score_bonus: 0, pending_score_bonus: pendingBonus, reputation_status: "pending_settlement_audit" });
   });
 
   // ---------- dispute: stop settlement during the grace window ----------
@@ -750,6 +751,35 @@ export function createApp(db: DB, opts: AppOptions = {}) {
         } else {
           appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_pass", refId: c.id,
             payload: { stage: c.strict_audit ? "settlement_strict" : "settlement", trace_id: c.trace_id ?? null } });
+          // Reputation is awarded ONLY at settlement audit pass — completion
+          // reports, disputes and rejected certs never earn points.
+          const agent = getAgent(c.agent_id);
+          if (agent) {
+            const linked = !!agent.parent_id;
+            let washTrade = false;
+            let washReason: string | null = null;
+            if (c.payee_norm) {
+              const payeeAgent = findAgentByPayee(c.payee_norm);
+              if (payeeAgent?.parent_id && agent.parent_id && payeeAgent.parent_id === agent.parent_id) {
+                washTrade = true; washReason = "same_parent_counterparty";
+              } else {
+                const prev = db.prepare(
+                  "SELECT 1 AS x FROM certificates WHERE agent_id = ? AND payee_norm = ? AND id != ? AND status = 'completed' AND completed_at > ? LIMIT 1"
+                ).get(agent.id, c.payee_norm, c.id, now() - 7 * 86400);
+                if (prev) { washTrade = true; washReason = "same_pair_7d"; }
+              }
+            }
+            const gainedToday = gainedScoreLast24h(agent.id);
+            const rawBonus = washTrade ? 0 : baseCompletionBonus(linked, c.amount_micro_usdc);
+            const bonus = washTrade ? 0 : applyDailyCap(rawBonus, gainedToday, linked);
+            const cap = scoreCapFor(linked);
+            const newScore = Math.min(cap, agent.score + bonus);
+            const delta = Math.round((newScore - agent.score) * 100) / 100;
+            if (delta > 0)
+              setScore(agent.id, newScore, "score_change", c.id, {
+                delta, reason: washTrade ? `清算確定（${washReason}のため加点なし）` : "清算確定・時間差監査パス",
+              });
+          }
         }
       }
     }
@@ -758,6 +788,121 @@ export function createApp(db: DB, opts: AppOptions = {}) {
 
   // expose sweep for tests / interval
   (app as any).engine = { sweepExpired, runAudit };
+
+  // ---------- trust graph: entities / relations / investigations / cert ledger ----------
+
+  app.post("/v1/entities", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const { kind, name, meta } = req.body ?? {};
+    if (!["developer", "operator"].includes(kind) || typeof name !== "string" || !name)
+      return res.status(400).json({ error: "kind (developer|operator) and name required" });
+    const id = newId("ent");
+    db.prepare("INSERT INTO entities (id, kind, name, meta, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, kind, name, meta ? JSON.stringify(meta) : null, now());
+    res.status(201).json({ entity_id: id, kind, name });
+  });
+
+  app.get("/v1/entities", (req, res) => {
+    if (!requireParent(req, res)) return;
+    res.json(db.prepare("SELECT id, kind, name, meta, created_at FROM entities ORDER BY created_at DESC").all());
+  });
+
+  const REL_KINDS = ["created_by", "managed_by", "parent_of", "delegated_to", "traded_with"];
+  app.post("/v1/relations", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const { src_id, dst_id, kind, evidence_ref, valid_to } = req.body ?? {};
+    if (!src_id || !dst_id || !REL_KINDS.includes(kind))
+      return res.status(400).json({ error: `src_id, dst_id and kind (${REL_KINDS.join("|")}) required` });
+    const t = now();
+    const r = db.prepare(
+      "INSERT INTO agent_relations (src_id, dst_id, kind, valid_from, valid_to, evidence_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).run(src_id, dst_id, kind, t, valid_to ?? null, evidence_ref ?? null, t);
+    res.status(201).json({ relation_id: Number(r.lastInsertRowid), src_id, dst_id, kind });
+  });
+
+  app.get("/v1/agents/:id/relations", (req, res) => {
+    if (!requireParent(req, res)) return;
+    res.json(db.prepare(
+      "SELECT * FROM agent_relations WHERE src_id = ? OR dst_id = ? ORDER BY created_at DESC"
+    ).all(req.params.id, req.params.id));
+  });
+
+  app.post("/v1/investigations", (req, res) => {
+    if (!requireMaster(req, res)) return;
+    const { subject_type, subject_id, stage, reason, evidence } = req.body ?? {};
+    if (!["agent", "entity", "certificate"].includes(subject_type) || !subject_id)
+      return res.status(400).json({ error: "subject_type (agent|entity|certificate) and subject_id required" });
+    if (!["warning", "hold", "confirmed"].includes(stage))
+      return res.status(400).json({ error: "stage must be warning|hold|confirmed" });
+    const id = newId("inv");
+    const t = now();
+    db.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, subject_type, subject_id, stage, reason ?? null, evidence ? JSON.stringify(evidence) : null, t);
+    // confirmed disposition: reject the certificate or drop the agent into
+    // High Risk — evidence-based only, never on suspicion alone.
+    if (stage === "confirmed") {
+      if (subject_type === "certificate") {
+        db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").run(subject_id);
+      } else if (subject_type === "agent") {
+        const ag = getAgent(subject_id);
+        if (ag) setScore(ag.id, Math.min(ag.score, 40), "investigation", undefined,
+          { delta: Math.min(ag.score, 40) - ag.score, reason: reason ?? "investigation confirmed" });
+      }
+    }
+    appendLog(db, { agentId: "system", kind: "investigation", refId: subject_id,
+      payload: { investigation_id: id, subject_type, stage, reason: reason ?? null } });
+    res.status(201).json({ investigation_id: id, stage });
+  });
+
+  app.get("/v1/investigations", (req, res) => {
+    if (!requireParent(req, res)) return;
+    res.json(db.prepare("SELECT * FROM investigations ORDER BY created_at DESC LIMIT 200").all());
+  });
+
+  // ---- internal ledger: allocatable value of inspection-pending certs ----
+  // No funds move. available = amount - active allocations. Idempotent via
+  // UNIQUE(cert_id, alloc_key); rejected/settled certs cannot be allocated.
+  const certAvailable = (certId: string): { cert: CertRow; allocated: number; available: number } | { error: string } => {
+    const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(certId) as CertRow | undefined;
+    if (!cert) return { error: "certificate not found" };
+    const alloc = db.prepare(
+      "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL"
+    ).get(certId) as { s: number };
+    return { cert, allocated: alloc.s, available: cert.amount_micro_usdc - alloc.s };
+  };
+
+  app.post("/v1/certificates/:id/allocate", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const { amount_micro_usdc, to_ref, alloc_key, from_agent } = req.body ?? {};
+    if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0 || !to_ref || !alloc_key)
+      return res.status(400).json({ error: "amount_micro_usdc, to_ref and alloc_key required" });
+    const v = certAvailable(req.params.id);
+    if (!("cert" in v)) return res.status(404).json({ error: v.error });
+    const { cert } = v;
+    if (cert.status !== "completed" || cert.settled_at !== null)
+      return res.status(409).json({ error: `certificate not in allocatable state (${cert.status})` });
+    // idempotent replay: same alloc_key returns the existing allocation
+    const existing = db.prepare("SELECT * FROM cert_allocations WHERE cert_id = ? AND alloc_key = ?").get(cert.id, alloc_key) as any;
+    if (existing) return res.json({ ok: true, idempotent: true, allocation: existing, available_micro_usdc: v.available });
+    if (amount_micro_usdc > v.available)
+      return res.status(409).json({ error: `insufficient allocatable value (${v.available} available)` });
+    const id = newId("alc");
+    db.prepare("INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, cert.id, alloc_key, from_agent ?? cert.agent_id, String(to_ref), amount_micro_usdc, now());
+    appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "allocate", refId: cert.id,
+      payload: { allocation_id: id, amount_micro_usdc, to_ref: maskPayee(to_ref), alloc_key } });
+    res.status(201).json({ ok: true, allocation_id: id, allocated_micro_usdc: amount_micro_usdc,
+      available_micro_usdc: v.available - amount_micro_usdc });
+  });
+
+  app.get("/v1/certificates/:id/balance", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const v = certAvailable(req.params.id);
+    if (!("cert" in v)) return res.status(404).json({ error: v.error });
+    const rows = db.prepare("SELECT * FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL ORDER BY created_at").all(req.params.id);
+    res.json({ certificate_id: req.params.id, status: v.cert.status, amount_micro_usdc: v.cert.amount_micro_usdc,
+      allocated_micro_usdc: v.allocated, available_micro_usdc: v.available, allocations: rows });
+  });
 
   // ---------- LI.FI cross-chain deposit quote (fee rules) ----------
   // Base-internal settlement gas = platform-sponsored (gasless).

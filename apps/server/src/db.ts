@@ -145,6 +145,64 @@ function migrate(db: DB) {
   if (!agentCols.some((c) => c.name === "wallet_address")) {
     db.exec("ALTER TABLE agents ADD COLUMN wallet_address TEXT");
   }
+  // ---- trust-graph extension: developer identity, anti-reset metadata ----
+  for (const col of [
+    ["developer_id", "TEXT"], ["agent_version", "TEXT"],
+    ["model_hash", "TEXT"], ["pubkey", "TEXT"],
+  ] as const) {
+    if (!agentCols.some((c) => c.name === col[0])) {
+      db.exec(`ALTER TABLE agents ADD COLUMN ${col[0]} ${col[1]}`);
+    }
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS entities (
+      id         TEXT PRIMARY KEY,          -- ent_... developer/operator account
+      kind       TEXT NOT NULL,             -- developer | operator
+      name       TEXT NOT NULL,
+      meta       TEXT,                      -- JSON
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_relations (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      src_id       TEXT NOT NULL,           -- agent or entity id
+      dst_id       TEXT NOT NULL,
+      kind         TEXT NOT NULL,           -- created_by|managed_by|parent_of|delegated_to|traded_with
+      valid_from   INTEGER NOT NULL,
+      valid_to     INTEGER,
+      evidence_ref TEXT,                    -- audit_log seq / cert id / tx hash
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rel_src ON agent_relations(src_id, kind);
+    CREATE INDEX IF NOT EXISTS idx_rel_dst ON agent_relations(dst_id, kind);
+
+    CREATE TABLE IF NOT EXISTS investigations (
+      id           TEXT PRIMARY KEY,        -- inv_...
+      subject_type TEXT NOT NULL,           -- agent | entity | certificate
+      subject_id   TEXT NOT NULL,
+      stage        TEXT NOT NULL DEFAULT 'warning', -- warning | hold | confirmed
+      reason       TEXT,
+      evidence     TEXT,                    -- JSON refs
+      created_at   INTEGER NOT NULL,
+      resolved_at  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_inv_subject ON investigations(subject_type, subject_id);
+
+    -- Internal ledger: allocatable (not yet settled) value of certificates.
+    -- No funds move — this tracks unconfirmed certificate value only.
+    CREATE TABLE IF NOT EXISTS cert_allocations (
+      id                 TEXT PRIMARY KEY,  -- alc_...
+      cert_id            TEXT NOT NULL REFERENCES certificates(id),
+      alloc_key          TEXT NOT NULL,     -- caller idempotency key
+      from_agent         TEXT NOT NULL,
+      to_ref             TEXT NOT NULL,     -- counterparty agent id or external ref
+      amount_micro_usdc  INTEGER NOT NULL,
+      created_at         INTEGER NOT NULL,
+      voided_at          INTEGER,
+      UNIQUE(cert_id, alloc_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_alloc_cert ON cert_allocations(cert_id, voided_at);
+  `);
   // backfill trace ids for pre-existing certificates
   db.exec("UPDATE certificates SET trace_id = 'trc_' || substr(id, 6) WHERE trace_id IS NULL");
 }

@@ -178,12 +178,17 @@ test("clean completion → proportional score bonus and settlement audit passes"
     body: { instruction_hash_echo: "h1", result: { delivered: true } },
   });
   assert.equal(done.status, 200);
-  assert.equal(done.json.score_bonus, 0.2); // standalone agent, $100 → +0.2 (cap 79)
+  // reputation is NOT awarded on the completion report — pending until the
+  // settlement-time audit (dispute window must close first)
+  assert.equal(done.json.pending_score_bonus, 0.2); // standalone agent, $100 → +0.2 (cap 79)
+  assert.equal(done.json.score_bonus, 0);
   const me = await api("GET", "/v1/agents/me", { agentId: a.agent_id, secret: a.hmac_secret });
-  assert.equal(me.json.score, 50.2);
-  // run settlement-time audit → cert marked settled, chain intact
+  assert.equal(me.json.score, 50, "score must not move at completion report");
+  // run settlement-time audit → bonus applies, cert marked settled, chain intact
   const audit = await api("POST", "/v1/audit/run", { parent: true });
   assert.ok(audit.json.audited >= 1);
+  const me2 = await api("GET", "/v1/agents/me", { agentId: a.agent_id, secret: a.hmac_secret });
+  assert.equal(me2.json.score, 50.2, "bonus applies at settlement audit");
   const verify = await api("GET", "/v1/parent/audit/verify", { parent: true });
   assert.equal(verify.json.ok, true);
 });
@@ -260,11 +265,13 @@ test("self score-history & masked transaction evidence", async () => {
     agentId: a.agent_id, secret: a.hmac_secret,
     body: { instruction_hash_echo: "ih_x", result: { secret: "result-body" } },
   });
+  // bonus is only applied once the settlement audit passes
+  await api("POST", "/v1/audit/run", { parent: true });
   const h = await api("GET", "/v1/agents/me/score-history", { agentId: a.agent_id, secret: a.hmac_secret });
   assert.equal(h.status, 200);
   const bonus = h.json.history.find((e: any) => e.delta === 0.2);
   assert.ok(bonus, "expected +0.2 score_change entry");
-  assert.match(bonus.reason, /正常完了/);
+  assert.match(bonus.reason, /清算確定/);
   const tx = await api("GET", "/v1/agents/me/transactions", { agentId: a.agent_id, secret: a.hmac_secret });
   assert.equal(tx.status, 200);
   const t = tx.json.transactions.find((x: any) => x.certificate_id === certId);
