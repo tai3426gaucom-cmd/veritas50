@@ -20,7 +20,7 @@ interface Agent {
   status: string; tier: string; policy: { spending_limit_micro: number | null; whitelist_only: number } | null;
 }
 interface Alert { id: number; agent_id: string; kind: string; message: string; read: number; created_at: number }
-interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number; strict_audit?: number; trace_id?: string }
+interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number; completed_at?: number | null; settled_at?: number | null; payment_fee_micro_usdc?: number; strict_audit?: number; trace_id?: string }
 interface Log { seq: number; agent_id: string; kind: string; hash: string; created_at: number; summary?: string; detail?: any }
 
 const TABS: { id: Tab; icon: any; key: string }[] = [
@@ -347,7 +347,15 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
   const blockedAnomalies = alerts.filter(a => !a.read).length;
   const verifiedAgents = agents.filter(a => a.score >= 85).length;
   const queue = certs.filter(c => c.status === "frozen" || c.status === "issued");
+  const settledCount = certs.filter(c => !!c.settled_at).length;
+  const issuedCount = certs.filter(c => ["issued", "completed", "settled"].includes(c.status)).length;
   const scoreColor = (s: number) => (s >= 85 ? "var(--emerald)" : s >= 50 ? "var(--amber)" : "var(--red)");
+
+  // ---- defense feed: security-relevant audit events, newest first ----
+  const DEF_KINDS = new Set(["audit_fail", "rate_limit_freeze", "strict_audit", "ai_fraud_flag", "blacklist", "settlement_reject", "violation", "violation_cascade"]);
+  const BLOCK_KINDS = new Set(["audit_fail", "rate_limit_freeze", "ai_fraud_flag", "blacklist", "settlement_reject"]);
+  const defenseEvents = logs.filter(l => DEF_KINDS.has(l.kind))
+    .slice(-60).reverse().slice(0, 8);
 
   // ---- Home charts: cumulative settled USDC + verified/blocked counts over certificate history ----
   const sortedCerts = [...certs].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
@@ -379,6 +387,49 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
       </div>
     </div>
   );
+
+  // Core-flow stepper (Home): Register → Score → Cert → Settlement → Audit
+  const FLOW_STEPS: { tab: Tab; icon: any; key: string; count: number; sub: string }[] = [
+    { tab: "agents", icon: Users, key: "flowStepRegister", count: agents.length, sub: "flowSubAgents" },
+    { tab: "agents", icon: ShieldCheck, key: "flowStepScore", count: verifiedAgents, sub: "flowSubVerified" },
+    { tab: "settlements", icon: ArrowLeftRight, key: "flowStepPayment", count: issuedCount, sub: "flowSubCerts" },
+    { tab: "settlements", icon: ArrowLeftRight, key: "flowStepSettle", count: settledCount, sub: "flowSubSettled" },
+    { tab: "security", icon: ShieldCheck, key: "flowStepAudit", count: chain?.ok === true ? 1 : 0, sub: "flowSubChain" },
+  ];
+  const FlowBar = () => (
+    <div className="flow-bar card">
+      {FLOW_STEPS.map((s, i) => (
+        <Fragment key={s.key}>
+          {i > 0 && <div className="flow-arrow">→</div>}
+          <button className="flow-step" onClick={() => setTab(s.tab)}>
+            <s.icon size={16} />
+            <span className="flow-step-label">{t(s.key)}</span>
+            <b className="flow-step-count">{s.count}</b>
+            <span className="flow-step-sub muted">{t(s.sub)}</span>
+          </button>
+        </Fragment>
+      ))}
+    </div>
+  );
+
+  // Certificate lifecycle stepper: issued → completed → settled (frozen/etc = red)
+  const CertStepper = ({ c }: { c: Cert }) => {
+    const special = ["frozen", "cancelled", "rejected", "expired"].includes(c.status);
+    if (special) return <span className={`badge b-${c.status === "frozen" ? "restricted" : "probation"}`}>{tk(lang, CS_KEY[c.status] ?? c.status)}</span>;
+    const stage = c.settled_at ? 3 : c.completed_at || c.status === "completed" ? 2 : 1;
+    const labels = ["stIssued", "stCompleted", "stSettled"];
+    return (
+      <span className="cert-stepper">
+        {labels.map((k, i) => (
+          <Fragment key={k}>
+            {i > 0 && <span className={`cert-step-line ${i < stage ? "on" : ""}`} />}
+            <span className={`cert-step-dot ${i < stage ? "on" : i === stage - 1 ? "cur" : ""}`} />
+          </Fragment>
+        ))}
+        <span className="cert-step-label">{t(labels[stage - 1])}</span>
+      </span>
+    );
+  };
 
   const navBtn = (n: (typeof TABS)[number]) => (
     <button key={n.id} className={`nav-btn ${tab === n.id ? "active" : ""}`} onClick={() => setTab(n.id)}>
@@ -420,6 +471,8 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 <button className="secondary" onClick={() => post("/v1/audit/run", {}, t("runAudit"))}>{t("runAudit")}</button>
               </div>
             </div>
+
+            <FlowBar />
 
             {(() => {
               const chainState = chain?.ok === true ? "ok" : (!chain || logs.length === 0 ? "wait" : "bad");
@@ -475,6 +528,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
         {tab === "agents" && (
           <>
             <h2>{t("agentsTitle")}</h2>
+            <p className="muted" style={{ marginTop: -6, marginBottom: 10, fontSize: 13 }}>{t("scoreRuleNote")}</p>
             <div className="agent-cards">{agents.map(a => <AgentCard key={a.id} a={a} />)}</div>
             <div className="table-wrap desktop-only">
               <table>
@@ -595,7 +649,10 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                     <tr key={c.id}>
                       <td className="mono">{c.id}</td><td className="mono">{c.agent_id}</td>
                       <td><b>{fmtUsdc(c.amount_micro_usdc)}</b></td>
-                      <td>{tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}</td>
+                      <td>
+                        {tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}
+                        <div style={{ marginTop: 6 }}><CertStepper c={c} /></div>
+                      </td>
                       <td>
                         {c.status === "frozen" && <>
                           <button onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: true }, t("approve"))}>{t("approve")}</button>
@@ -681,6 +738,28 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
         {tab === "security" && (
           <>
             <h2>{t("alertsTitle")}</h2>
+            {defenseEvents.length > 0 && (
+              <div className="def-feed">
+                <div className="def-feed-title">{t("defFeedTitle")}</div>
+                {defenseEvents.map(l => {
+                  const blocked = BLOCK_KINDS.has(l.kind);
+                  return (
+                    <div key={l.seq} className={`def-card ${blocked ? "blocked" : "flagged"}`}>
+                      <span className={`def-badge ${blocked ? "b-restricted" : "b-probation"}`}>
+                        {blocked ? t("defBlocked") : t("defFlagged")}
+                      </span>
+                      <div className="def-body">
+                        <b>{l.kind}</b>
+                        <span className="muted"> · {summarizeLogL(l.kind, l.detail?.payload, l.detail?.ref_id ?? null, lang)}</span>
+                        <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
+                          {l.agent_id} · {l.created_at ? new Date(l.created_at * 1000).toLocaleString() : "-"}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <div className="table-wrap">
               <table>
                 <thead><tr><th>{t("thId")}</th><th>{t("thKind")}</th><th>{t("thAgent")}</th><th>{t("thMessage")}</th><th>{t("thRead")}</th></tr></thead>
@@ -802,6 +881,11 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               <button className={ciTab === "register" ? "active" : ""} onClick={() => setCiTab("register")}>{t("ciTabRegister")}</button>
             </div>
             <div className="modal-body">
+              <div className="conn-chips">
+                <span className={`conn-chip ${agents.length > 0 ? "on" : ""}`}>● {t("connApi")}</span>
+                <span className="conn-chip on">{agents.length} {t("connAgents")}</span>
+                <span className={`conn-chip ${chain?.ok === true ? "on" : ""}`}>{t("connChain")}</span>
+              </div>
               {ciTab === "mcp" ? (
                 <>
                   <div className="ci-block">

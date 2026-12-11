@@ -343,3 +343,39 @@ th { background: var(--panel-2); }
 }
 @media (min-width: 900px) { .tour-caption { bottom: 40px; font-size: 19px; } }
 :root[data-theme="light"] .tour-caption { background: rgba(255,255,255,0.85); color: #0c1f1a; border-color: rgba(6,78,59,0.15); }
+
+/* ===== Core-flow stepper (Home) ===== */
+.flow-bar { display: flex; align-items: stretch; gap: 6px; padding: 12px; margin-top: 16px; overflow-x: auto; }
+.flow-step { flex: 1; min-width: 120px; display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 10px 8px; border-radius: 10px; border: 1px solid var(--border); background: transparent;
+  color: var(--text); cursor: pointer; text-align: center; }
+.flow-step:hover { border-color: var(--emerald); background: rgba(16,185,129,0.06); }
+.flow-step-label { font-size: 11px; font-weight: 600; }
+.flow-step-count { font-size: 20px; color: var(--emerald); }
+.flow-step-sub { font-size: 10px; }
+.flow-arrow { align-self: center; color: var(--text-dim); font-size: 14px; flex: 0 0 auto; }
+
+/* ===== Defense feed (Security) ===== */
+.def-feed { display: grid; gap: 8px; margin: 10px 0 16px; }
+.def-feed-title { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim); }
+.def-card { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--card-bg, rgba(255,255,255,0.02)); }
+.def-card.blocked { border-left: 3px solid var(--red, #ef4444); }
+.def-card.flagged { border-left: 3px solid var(--amber, #f59e0b); }
+.def-badge { flex: 0 0 auto; font-size: 10px; font-weight: 700; letter-spacing: .05em; padding: 3px 8px; border-radius: 999px; text-transform: uppercase; }
+.def-body { font-size: 13px; line-height: 1.4; min-width: 0; }
+
+/* ===== Certificate lifecycle stepper ===== */
+.cert-stepper { display: inline-flex; align-items: center; gap: 4px; margin-top: 2px; }
+.cert-step-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border); display: inline-block; }
+.cert-step-dot.on { background: var(--emerald); }
+.cert-step-dot.cur { background: var(--amber); box-shadow: 0 0 0 3px rgba(245,158,11,0.2); }
+.cert-step-line { width: 14px; height: 2px; background: var(--border); display: inline-block; }
+.cert-step-line.on { background: var(--emerald); }
+.cert-step-label { font-size: 10px; color: var(--text-dim); margin-left: 4px; }
+
+/* ===== Connect modal status chips ===== */
+.conn-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.conn-chip { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-dim); }
+.conn-chip.on { color: var(--emerald); border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.08); }
