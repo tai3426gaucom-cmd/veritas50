@@ -171,16 +171,24 @@ export default function Dashboard() {
   const refresh = useCallback(async () => {
     const t0 = performance.now();
     try {
-      const [a, al, c, l, v, f] = await Promise.all([
-        get("/v1/parent/agents"), get("/v1/parent/alerts"),
-        get("/v1/parent/certificates"), get("/v1/parent/audit/logs"),
-        get("/v1/parent/audit/verify"), get("/v1/parent/feature-flags"),
+      // phase 1: status-critical endpoints — resolve fast so the API pill and
+      // audit-chain badge render immediately; phase 2 fills in the rest.
+      const [v, l, a] = await Promise.all([
+        get("/v1/parent/audit/verify"), get("/v1/parent/audit/logs"), get("/v1/parent/agents"),
       ]);
       const arr = (x: any) => (Array.isArray(x) ? x : []);
-      setAgents(arr(a)); setAlerts(arr(al)); setCerts(arr(c)); setLogs(arr(l));
-      setChain(v && typeof v === "object" ? v : null); setFlags(f && typeof f === "object" ? f : null);
+      setAgents(arr(a)); setLogs(arr(l));
+      setChain(v && typeof v === "object" ? v : null);
       setApiState("ok"); setApiMs(Math.round(performance.now() - t0));
-    } catch (e) { setApiState("err"); setMsg(t("apiConnErr") + ": " + String(e)); }
+    } catch (e) { setApiState("err"); setMsg(t("apiConnErr") + ": " + String(e)); return; }
+    try {
+      const [al, c, f] = await Promise.all([
+        get("/v1/parent/alerts"), get("/v1/parent/certificates"), get("/v1/parent/feature-flags"),
+      ]);
+      const arr = (x: any) => (Array.isArray(x) ? x : []);
+      setAlerts(arr(al)); setCerts(arr(c));
+      setFlags(f && typeof f === "object" ? f : null);
+    } catch { /* non-critical panels keep previous data */ }
   }, [get]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { refresh(); const iv = setInterval(refresh, 10000); return () => clearInterval(iv); }, [refresh]);

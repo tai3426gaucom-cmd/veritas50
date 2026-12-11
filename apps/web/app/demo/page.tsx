@@ -189,6 +189,12 @@ export default function DemoPage() {
         <button className="demo-btn" onClick={runNormal} disabled={busy !== ""}>
           {busy === "s1" ? `Running… ${s1Stage}` : done.s1 ? "✓ Step 1 complete — run again" : "▶ Send Signed Payment Request ($2.50 USDC)"}
         </button>
+        {busy === "s1" && !s1Result && (
+          <div className="demo-result pending">
+            <div className="demo-result-title">⏳ {s1Stage || "Sending signed request…"}</div>
+            <div className="demo-grid"><span>HMAC-SHA256</span><b>signed · nonce · UTC timestamp</b></div>
+          </div>
+        )}
         {s1Result && (
           <div className="demo-result ok">
             <div className="demo-result-title">✓ Instant Payment Certificate Issued</div>
@@ -213,6 +219,12 @@ export default function DemoPage() {
         <button className="demo-btn danger" onClick={runGuardrail} disabled={busy !== ""}>
           {busy === "s2" ? `Firing burst… ${s2Progress}/15` : done.s2 ? "✓ Step 2 complete — run again" : "▶ Trigger Velocity Guard (15 rapid requests)"}
         </button>
+        {busy === "s2" && !s2Result && (
+          <div className="demo-result pending">
+            <div className="demo-result-title">⏳ Burst in flight — {s2Progress}/15 requests sent</div>
+            <div className="demo-grid"><span>Watching for</span><b>velocity limit → auto-freeze</b></div>
+          </div>
+        )}
         {s2Result && (
           <div className="demo-result bad">
             <div className="demo-result-title">⛔ {s2Result.frozen} certificate(s) AUTO-FROZEN — payout held for parent review</div>

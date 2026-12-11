@@ -402,6 +402,10 @@ th { background: var(--panel-2); }
 .demo-result { margin-top: 18px; border-radius: 12px; padding: 16px 20px; font-size: 14px; }
 .demo-result.ok { border: 1px solid rgba(16,185,129,.5); background: rgba(16,185,129,.07); }
 .demo-result.bad { border: 1px solid rgba(239,68,68,.55); background: rgba(239,68,68,.08); }
+.demo-result.pending { border: 1px solid rgba(96,165,250,.5); background: rgba(96,165,250,.07); }
+.demo-result.pending .demo-result-title { color: #60a5fa; }
+@keyframes demoPulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+.demo-result.pending .demo-result-title { animation: demoPulse 1.1s ease-in-out infinite; }
 .demo-result-title { font-weight: 800; font-size: 16px; margin-bottom: 10px; }
 .demo-grid { display: grid; grid-template-columns: 150px 1fr; gap: 6px 16px; align-items: baseline; }
 .demo-grid > span { color: var(--text-dim, #9ca3af); font-size: 13px; }
