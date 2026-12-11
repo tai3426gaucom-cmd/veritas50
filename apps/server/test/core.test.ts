@@ -54,8 +54,9 @@ test("register starts at score 50", async () => {
   const a = await register("agent-a");
   assert.equal(a.score, 50);
   const pub = await api("GET", `/v1/agents/${a.agent_id}/score`);
-  assert.equal(pub.json.badge, null); // probation tier is private
-  assert.equal(pub.json.score, null);
+  assert.equal(pub.json.badge, null);
+  assert.equal(pub.json.rank, "starter"); // 50 → Starter rank; exact score never exposed
+  assert.equal(pub.json.score, undefined);
 });
 
 test("rejects bad signature / stale timestamp / nonce replay", async () => {
@@ -379,12 +380,12 @@ test("post-settlement fraud: blacklist cascades to related wallets, blocks payee
   assert.equal(bl.status, 201);
   assert.equal((await bl.json()).blacklisted, 2);
 
-  // linked agent score dropped to <=44 and locked (check via parent view —
-  // a locked agent can no longer authenticate self-service calls)
+  // linked agent score dropped into High Risk — no account freeze/lock write
   const agents = await api("GET", "/v1/parent/agents", { parent: true });
-  const locked = agents.json.find((x: any) => x.id === victim.agent_id);
-  assert.ok(locked.score <= 44, `score should be <=44, got ${locked.score}`);
-  assert.equal(locked.status, "locked");
+  const dropped = agents.json.find((x: any) => x.id === victim.agent_id);
+  assert.ok(dropped.score <= 44, `score should be <=44, got ${dropped.score}`);
+  assert.notEqual(dropped.status, "locked");
+  assert.equal(dropped.tier, "high_risk");
 
   // any new payment to the blacklisted payee is globally blocked
   const other = await register("other-agent");
@@ -418,7 +419,7 @@ test("evidence trail: trace_id links request→issue→audit→settlement→fund
   const traceId = req.json.trace_id;
   await api("POST", `/v1/payments/${certId}/complete`, {
     agentId: a.agent_id, secret: a.hmac_secret,
-    body: { instruction_hash_echo: "ih_t", result: {} },
+    body: { instruction_hash_echo: "ih_t", result: { ok: true } },
   });
   await api("POST", "/v1/audit/run", { parent: true });
   // post-settlement on-chain fund movement recorded into the same trail
@@ -468,7 +469,7 @@ test("on-chain settlement bridge: wallet stored, chain-queue lists audit-cleared
   const certId = req.json.certificate_id;
   await api("POST", `/v1/payments/${certId}/complete`, {
     agentId: payer.agent_id, secret: payer.hmac_secret,
-    body: { instruction_hash_echo: "ih_chain", result: {} },
+    body: { instruction_hash_echo: "ih_chain", result: { ok: true } },
   });
   await api("POST", "/v1/audit/run", { parent: true });
 
@@ -494,4 +495,43 @@ test("on-chain settlement bridge: wallet stored, chain-queue lists audit-cleared
   assert.equal(rec.status, 200);
   const q2 = await api("GET", "/v1/settlement/chain-queue", { parent: true });
   assert.ok(!q2.json.certificates.some((c: any) => c.id === certId), "chain-settled cert must leave the queue");
+});
+
+test("lightweight completion check: empty/error result → rejected, not settled", async () => {
+  const a = await register("light-agent");
+  const req = await api("POST", "/v1/payments/request", {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "x", parent_instruction_hash: "ih_l" },
+  });
+  const certId = req.json.certificate_id;
+  const done = await api("POST", `/v1/payments/${certId}/complete`, {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { instruction_hash_echo: "ih_l", result: { error: "upstream timeout" } },
+  });
+  assert.equal(done.status, 200);
+  assert.equal(done.json.status, "rejected");
+  // rejected certs never reach the settlement queue
+  await api("POST", "/v1/audit/run", { parent: true });
+  const q = await api("GET", "/v1/settlement/queue", { parent: true });
+  assert.ok(!q.json.certificates?.some?.((c: any) => c.id === certId) ?? true);
+});
+
+test("dispute: buyer agent or parent can reject a completed cert before settlement", async () => {
+  const a = await register("disp-agent");
+  const req = await api("POST", "/v1/payments/request", {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { amount_micro_usdc: 100, job_type: "light", payee: "x", parent_instruction_hash: "ih_d" },
+  });
+  const certId = req.json.certificate_id;
+  await api("POST", `/v1/payments/${certId}/complete`, {
+    agentId: a.agent_id, secret: a.hmac_secret,
+    body: { instruction_hash_echo: "ih_d", result: { ok: true } },
+  });
+  // dispute via parent token during the grace window
+  const d = await api("POST", `/v1/payments/${certId}/dispute`, { parent: true, body: { reason: "deliverable missing" } });
+  assert.equal(d.status, 200);
+  assert.equal(d.json.status, "rejected");
+  // second dispute → 409 (already rejected)
+  const d2 = await api("POST", `/v1/payments/${certId}/dispute`, { parent: true, body: {} });
+  assert.equal(d2.status, 409);
 });

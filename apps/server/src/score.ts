@@ -1,23 +1,25 @@
-export type Tier = "verified" | "trusted" | "probation" | "restricted";
+// 4-tier public rank system — kept in sync with apps/worker/src/lib.ts.
+// Exact internal score (1-100) stays in the DB; public APIs only expose rank.
+export type Tier = "verified" | "standard" | "starter" | "high_risk";
 
 export const TIER_RANGES: Record<Tier, [number, number]> = {
-  verified: [85, 100],   // Veritas Verified badge — publicly displayable
-  trusted: [61, 84],     // private
-  probation: [45, 60],   // private (initial 50 lives here)
-  restricted: [1, 44],   // locked — silent block by partner filters
+  verified: [85, 100],
+  standard: [60, 84],
+  starter: [45, 59],
+  high_risk: [1, 44],
 };
 
 export function tierOf(score: number): Tier {
   if (score >= 85) return "verified";
-  if (score >= 61) return "trusted";
-  if (score >= 45) return "probation";
-  return "restricted";
+  if (score >= 60) return "standard";
+  if (score >= 45) return "starter";
+  return "high_risk";
 }
 
-/** Public visibility of a score, per spec section 2.C privacy rules. */
-export function publicView(score: number): { badge: boolean; scoreVisible: boolean } {
+/** Public view: rank label + Verified badge only — never the numeric score. */
+export function publicView(score: number): { badge: boolean; rank: Tier } {
   const t = tierOf(score);
-  return { badge: t === "verified", scoreVisible: t === "verified" };
+  return { badge: t === "verified", rank: t };
 }
 
 /**
@@ -76,4 +78,22 @@ export function applyDailyCap(bonus: number, gainedToday: number, linked: boolea
 
 export function scoreCapFor(linked: boolean): number {
   return linked ? LINKED_SCORE_CAP : STANDALONE_SCORE_CAP;
+}
+
+/** Lightweight completion sanity check — kept in sync with worker lib.ts. */
+export function isEmptyOrErrorResult(result: unknown): boolean {
+  if (result === null || result === undefined) return true;
+  if (typeof result === "string") {
+    const s = result.trim();
+    if (!s) return true;
+    return /\b(error|exception|failed|failure|timeout|fatal|denied)\b/i.test(s);
+  }
+  if (Array.isArray(result)) return result.length === 0 || result.every(isEmptyOrErrorResult);
+  if (typeof result === "object") {
+    const vals = Object.values(result as Record<string, unknown>);
+    if (vals.length === 0) return true;
+    if (vals.every((v) => v === null || v === undefined || v === "")) return true;
+    return vals.some((v) => typeof v === "string" && /\b(error|exception|failed|failure|timeout|fatal|denied)\b/i.test(v));
+  }
+  return false;
 }

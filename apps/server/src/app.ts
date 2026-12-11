@@ -16,7 +16,7 @@ import {
 } from "./fees.js";
 import {
   tierOf, publicView, applyViolation,
-  baseCompletionBonus, applyDailyCap, scoreCapFor,
+  baseCompletionBonus, applyDailyCap, scoreCapFor, isEmptyOrErrorResult,
   VOLUME_TIER_MICRO_USDC, VOLUME_TIER_FEE_BPS,
   PARENT_PREMIUM_AVG_SCORE, PARENT_PREMIUM_INITIAL_SCORE,
 } from "./score.js";
@@ -206,8 +206,8 @@ export function createApp(db: DB, opts: AppOptions = {}) {
         setScore(m.id, dropped, "violation_cascade", refId, { delta: dropped - m.score, reason: `連座（${agent.id}が44点以下へ転落）` });
         alert(m.id, agent.parent_id, "score_drop", `連座スコア低下: ${m.score} → ${dropped} (cause: ${agent.id})`);
       }
-      db.prepare("UPDATE agents SET status = 'locked' WHERE id = ?").run(agent.id);
-      appendLog(db, { agentId: agent.id, kind: "lock", refId, payload: { reason: "score <= 44" } });
+      // No account freeze: score <= 44 yields the public "High Risk" rank
+      // and blocks new issuance via the restricted-tier check.
     }
   };
 
@@ -299,7 +299,8 @@ export function createApp(db: DB, opts: AppOptions = {}) {
 
   // ---------- public ----------
 
-  /** Public score view — only Verified tier exposes badge/score (privacy rules). */
+  /** Public score view — 4-tier rank label + Verified badge only; the exact
+   *  internal score is never exposed to public APIs or counterparties. */
   app.get("/v1/agents/:id/score", (req, res) => {
     const agent = getAgent(req.params.id);
     if (!agent) return res.status(404).json({ error: "not found" });
@@ -307,8 +308,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     res.json({
       agent_id: agent.id,
       badge: view.badge ? "Veritas Verified" : null,
-      score: view.scoreVisible ? agent.score : null,
-      tier_visible: view.scoreVisible ? tierOf(agent.score) : "hidden",
+      rank: view.rank,
     });
   });
 
@@ -604,6 +604,15 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       return res.status(422).json({ error: "audit failed: instruction hash mismatch", certificate_id: cert.id });
     }
 
+    // Lightweight completion check: no quality grading — reject only empty
+    // payloads or obvious system-error text. Anomalies go through dispute.
+    if (isEmptyOrErrorResult(result)) {
+      db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").run(cert.id);
+      appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "reject", refId: cert.id,
+        payload: { stage: "completion", reason: "empty_or_error_result", trace_id: cert.trace_id ?? null } });
+      return res.json({ ok: true, certificate_id: cert.id, status: "rejected", reason: "empty_or_error_result" });
+    }
+
     const executionHash = sha256Hex(`${cert.parent_instruction_hash}|${JSON.stringify(result ?? {})}`);
     db.prepare("UPDATE certificates SET status = 'completed', completed_at = ? WHERE id = ?").run(t, cert.id);
     // masking: result body is never stored — only its hash for tamper evidence
@@ -639,6 +648,35 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     });
 
     res.json({ ok: true, certificate_id: cert.id, status: "completed", execution_hash: executionHash, score_bonus: delta });
+  });
+
+  // ---------- dispute: stop settlement during the grace window ----------
+  // Owning agent (HMAC) or the parent console token can reject a completed,
+  // not-yet-settled certificate before batch settlement picks it up.
+  app.post("/v1/payments/:id/dispute", (req, res) => {
+    const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(req.params.id) as CertRow | undefined;
+    if (!cert) return res.status(404).json({ error: "certificate not found" });
+
+    const parentOk = req.header("x-veritas-parent-token") === parentToken;
+    if (!parentOk) {
+      const agent = authenticate(req, res);
+      if (!agent) return;
+      if (cert.agent_id !== agent.id && cert.parent_id !== agent.id)
+        return res.status(404).json({ error: "certificate not found" });
+    }
+
+    if (cert.status !== "completed" || cert.settled_at !== null)
+      return res.status(409).json({ error: `cannot dispute from status ${cert.status}` });
+
+    const { reason } = req.body ?? {};
+    db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").run(cert.id);
+    appendLog(db, {
+      agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
+      payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent" },
+    });
+    alert(cert.agent_id, cert.parent_id, "dispute",
+      `証明書 ${cert.id} に異議申し立て：清算前に却下しました`);
+    res.json({ ok: true, certificate_id: cert.id, status: "rejected" });
   });
 
   app.get("/v1/payments/:id", (req, res) => {
@@ -980,8 +1018,8 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       const newScore = Math.min(ag.score, 44);
       if (newScore !== ag.score) setScore(aid, newScore, "blacklist", cert?.id,
         { delta: newScore - ag.score, reason: reason ?? "blacklist cascade" });
-      db.prepare("UPDATE agents SET status = 'locked' WHERE id = ?").run(aid);
-      alert(aid, ag.parent_id, "blacklist", `ブラックリスト連鎖：${maskPayee(address)} に関連するためロック（score → ${newScore}）`);
+      // No account freeze — drop into the public "High Risk" rank instead.
+      alert(aid, ag.parent_id, "blacklist", `ブラックリスト連鎖：${maskPayee(address)} に関連するためHigh Risk化（score → ${newScore}）`);
     }
     appendLog(db, {
       agentId: "system", kind: "blacklist",

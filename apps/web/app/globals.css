@@ -104,6 +104,9 @@ td b { color: #fff; }
   border-color: rgba(16, 185, 129, 0.4);
   box-shadow: 0 0 12px rgba(16, 185, 129, 0.25);
 }
+.b-standard { background: rgba(59,130,246,.14); color: #93C5FD; border-color: rgba(59,130,246,.35); }
+.b-starter { background: rgba(245,158,11,.12); color: #FCD34D; border-color: rgba(245,158,11,.3); }
+.b-high_risk { background: rgba(239,68,68,.12); color: #FCA5A5; border-color: rgba(239,68,68,.3); }
 .b-trusted { background: rgba(59,130,246,.14); color: #93C5FD; border-color: rgba(59,130,246,.35); }
 .b-probation { background: rgba(245,158,11,.12); color: #FCD34D; border-color: rgba(245,158,11,.3); }
 .b-restricted { background: rgba(239,68,68,.12); color: #FCA5A5; border-color: rgba(239,68,68,.3); }

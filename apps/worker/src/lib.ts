@@ -14,19 +14,21 @@ export function slaDeadline(jobType: string, nowSec: number): number | null {
   return base ? nowSec + base : null;
 }
 
-export type Tier = "verified" | "trusted" | "probation" | "restricted";
+// 4-tier public rank system: exact internal score (1-100) is never exposed
+// externally — only these rank labels are returned to public APIs/counterparties.
+export type Tier = "verified" | "standard" | "starter" | "high_risk";
 
 export function tierOf(score: number): Tier {
   if (score >= 85) return "verified";
-  if (score >= 61) return "trusted";
-  if (score >= 45) return "probation";
-  return "restricted";
+  if (score >= 60) return "standard";
+  if (score >= 45) return "starter";
+  return "high_risk";
 }
 
-/** Public visibility of a score, per SPEC privacy rules. */
-export function publicView(score: number): { badge: boolean; scoreVisible: boolean } {
+/** Public view: rank label + Verified badge only — never the numeric score. */
+export function publicView(score: number): { badge: boolean; rank: Tier } {
   const t = tierOf(score);
-  return { badge: t === "verified", scoreVisible: t === "verified" };
+  return { badge: t === "verified", rank: t };
 }
 
 export function cleanBonus(currentScore: number): number {
@@ -83,4 +85,26 @@ export function applyDailyCap(bonus: number, gainedToday: number, linked: boolea
 
 export function scoreCapFor(linked: boolean): number {
   return linked ? LINKED_SCORE_CAP : STANDALONE_SCORE_CAP;
+}
+
+/**
+ * Lightweight completion sanity check: reject only empty payloads or obvious
+ * system-error strings. No quality grading — disputes handle anomalies later.
+ */
+export function isEmptyOrErrorResult(result: unknown): boolean {
+  if (result === null || result === undefined) return true;
+  if (typeof result === "string") {
+    const s = result.trim();
+    if (!s) return true;
+    return /\b(error|exception|failed|failure|timeout|fatal|denied)\b/i.test(s);
+  }
+  if (Array.isArray(result)) return result.length === 0 || result.every(isEmptyOrErrorResult);
+  if (typeof result === "object") {
+    const vals = Object.values(result as Record<string, unknown>);
+    if (vals.length === 0) return true;
+    if (vals.every((v) => v === null || v === undefined || v === "")) return true;
+    // obvious system-error text anywhere in the payload
+    return vals.some((v) => typeof v === "string" && /\b(error|exception|failed|failure|timeout|fatal|denied)\b/i.test(v));
+  }
+  return false;
 }
