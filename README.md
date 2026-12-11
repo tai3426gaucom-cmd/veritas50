@@ -186,6 +186,26 @@ ESCROW_ADDRESS=0x... MOCK_USDC_ADDRESS=0x... PRIVATE_KEY=0xac0974...ff80 \
 
 **注意**: オンチェーン清算の対象は `payee` が `0x` アドレス、または `wallet_address` 登録済みエージェントの証明書のみ。`"vendor-corp"` のような非アドレス payee はスキップされキューに残る。
 
+#### 清算の自動化（GitHub Actions cron）
+
+`.github/workflows/settle-cron.yml` が6時間ごと（＋手動 `workflow_dispatch`、dry-run可）に `settle:baseSepolia` を実行する。有効化にはリポジトリ Secrets に以下を登録：
+
+| Secret | 内容 |
+|---|---|
+| `VERITAS50_API_URL` | `https://api.veritas50.dev` |
+| `VERITAS_PARENT_TOKEN` / `VERITAS_MASTER_TOKEN` | APIトークン |
+| `ESCROW_ADDRESS` | VeritasEscrow アドレス |
+| `USDC_ADDRESS` | USDC アドレス（省略時はchainIdから自動選択） |
+| `OPERATOR_PRIVATE_KEY` | 清算用EOAの秘密鍵（**テストネット専用。メインネット移行時は要再考**） |
+
+Variables（任意）: `SETTLE_NETWORK`（`baseSepolia`/`base`）、`STRICT_AUDIT_FEE_BPS`。
+
+#### 運用・監視
+
+- **セキュリティアラートWebhook**: Worker の `ALERT_WEBHOOK_URL` シークレットに Slack互換Webhookを設定すると、フリーズ・AI不正検知・連座・ブラックリスト連鎖・SLA失効の各アラートが外部通知される（未設定でもコンソール内アラートは従来通り）。
+- **日次メンテナンスcron**: `wrangler.toml` の `[triggers]` で毎日 03:17 UTC に SLA sweep＋決済監査（`runAudit`）＋ `nonces`/`rate_events` の24h超パージを自動実行。
+- **メインネット移行チェックリスト**: ① `PRIVATE_KEY` を KMS/Secrets管理へ移行 ② `contracts` を `base` (8453) へデプロイ＋実USDC確認 ③ `SETTLE_NETWORK=base` と `settle:base` を有効化 ④ `ALERT_WEBHOOK_URL` 設定 ⑤ 保証機能フラグの解放判断（`/v1/admin/feature-flags`、master token）。
+
 ### Step 4: 親AI管理画面（`apps/web`, Next.js 15）
 
 `http://localhost:3000` のダッシュボード: エージェント一覧（スコア・区分バッジ・違反数・状態）、支払上限＆ホワイトリスト設定、アラート確認・既読、フリーズ証明書の承認/却下、証明書一覧、改ざん不可監査ログ閲覧、ハッシュチェーン検証、監査手動実行、**手数料ルール表示（決済1.5%＋API従量課金）と評価パネルの利用明細**。10秒ごと自動更新。`output: "export"` で `out/` に静的エクスポート → **Cloudflare Pages 配信可能**。

@@ -1,0 +1,62 @@
+name: settlement-cron
+
+# Automated on-chain settlement: every 6 hours (and on demand) the operator
+# script pulls audit-cleared certificates from the API and batch-settles
+# them on Base Sepolia via VeritasEscrow.batchSettle().
+#
+# Required GitHub repository secrets (Settings → Secrets → Actions):
+#   VERITAS50_API_URL   e.g. https://api.veritas50.dev
+#   VERITAS_PARENT_TOKEN
+#   VERITAS_MASTER_TOKEN
+#   ESCROW_ADDRESS      VeritasEscrow contract address
+#   USDC_ADDRESS        USDC token address (optional — auto-selected by chainId)
+#   OPERATOR_PRIVATE_KEY  deployer/owner EOA key (testnet only for now)
+# Optional variables (Settings → Variables):
+#   STRICT_AUDIT_FEE_BPS  audit fee in bps applied to strict_audit certs (default 0)
+#   SETTLE_NETWORK        baseSepolia (default) | base
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only — do not broadcast transactions"
+        type: boolean
+        default: false
+
+jobs:
+  settle:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (npm workspaces)
+        working-directory: .
+        run: npm ci
+
+      - name: Compile contracts
+        run: npx hardhat compile
+
+      - name: Settle audit-cleared certificates on-chain
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then export DRY_RUN=1; fi
+          npm run "settle:${SETTLE_NETWORK:-baseSepolia}"
+        env:
+          VERITAS50_API_URL: ${{ secrets.VERITAS50_API_URL }}
+          VERITAS_PARENT_TOKEN: ${{ secrets.VERITAS_PARENT_TOKEN }}
+          VERITAS_MASTER_TOKEN: ${{ secrets.VERITAS_MASTER_TOKEN }}
+          ESCROW_ADDRESS: ${{ secrets.ESCROW_ADDRESS }}
+          USDC_ADDRESS: ${{ secrets.USDC_ADDRESS }}
+          PRIVATE_KEY: ${{ secrets.OPERATOR_PRIVATE_KEY }}
+          STRICT_AUDIT_FEE_BPS: ${{ vars.STRICT_AUDIT_FEE_BPS || '0' }}
+          SETTLE_NETWORK: ${{ vars.SETTLE_NETWORK || 'baseSepolia' }}

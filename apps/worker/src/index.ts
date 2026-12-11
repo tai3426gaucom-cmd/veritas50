@@ -19,6 +19,8 @@ export interface Env {
   DB: D1Database;
   PARENT_TOKEN?: string;
   MASTER_TOKEN?: string;
+  /** Optional Slack-compatible webhook for security alerts (freeze, fraud, cascade…). */
+  ALERT_WEBHOOK_URL?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -181,9 +183,18 @@ async function initialScoreFor(db: D1Database, parentId: string | null): Promise
   return (row?.avg ?? 0) >= PARENT_PREMIUM_AVG_SCORE ? PARENT_PREMIUM_INITIAL_SCORE : 50;
 }
 
-async function alert(db: D1Database, agentId: string, parentId: string | null, kind: string, message: string) {
+async function alert(db: D1Database, agentId: string, parentId: string | null, kind: string, message: string, webhookUrl?: string) {
   await db.prepare("INSERT INTO alerts (agent_id, parent_id, kind, message, created_at) VALUES (?, ?, ?, ?, ?)")
     .bind(agentId, parentId, kind, message, nowSec()).run();
+  if (webhookUrl) {
+    try {
+      await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: `:rotating_light: [Veritas50] ${kind}: ${message}` }),
+      });
+    } catch { /* webhook is best-effort — never block the request path */ }
+  }
 }
 
 async function setScore(db: D1Database, agentId: string, newScore: number, kind: string, refId?: string, extra?: Record<string, unknown>) {
@@ -200,12 +211,12 @@ function maskPayee(p: unknown): string {
   return s;
 }
 
-async function recordViolation(db: D1Database, agent: AgentRow, refId: string, reason: string) {
+async function recordViolation(db: D1Database, agent: AgentRow, refId: string, reason: string, webhookUrl?: string) {
   const violations = agent.violations + 1;
   await db.prepare("UPDATE agents SET violations = ? WHERE id = ?").bind(violations, agent.id).run();
   const res = applyViolation(agent.score, agent.violations);
   await setScore(db, agent.id, res.newScore, "violation", refId, { delta: res.newScore - agent.score, reason });
-  await alert(db, agent.id, agent.parent_id, "violation", `${reason} (score ${agent.score} → ${res.newScore})`);
+  await alert(db, agent.id, agent.parent_id, "violation", `${reason} (score ${agent.score} → ${res.newScore})`, webhookUrl);
   await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "violation", refId,
     payload: { reason, score: res.newScore, delta: res.newScore - agent.score } });
 
@@ -217,14 +228,14 @@ async function recordViolation(db: D1Database, agent: AgentRow, refId: string, r
       if (m.id === agent.id) continue;
       const dropped = Math.max(1, m.score - 10);
       await setScore(db, m.id, dropped, "violation_cascade", refId, { delta: dropped - m.score, reason: `連座（${agent.id}が44点以下へ転落）` });
-      await alert(db, m.id, agent.parent_id, "score_drop", `連座スコア低下: ${m.score} → ${dropped} (cause: ${agent.id})`);
+      await alert(db, m.id, agent.parent_id, "score_drop", `連座スコア低下: ${m.score} → ${dropped} (cause: ${agent.id})`, webhookUrl);
     }
     await db.prepare("UPDATE agents SET status = 'locked' WHERE id = ?").bind(agent.id).run();
     await appendLog(db, { agentId: agent.id, kind: "lock", refId, payload: { reason: "score <= 44" } });
   }
 }
 
-async function sweepExpired(db: D1Database) {
+async function sweepExpired(db: D1Database, webhookUrl?: string) {
   const t = nowSec();
   const { results: overdue } = await db.prepare(
     "SELECT * FROM certificates WHERE status = 'issued' AND sla_deadline IS NOT NULL AND sla_deadline < ?"
@@ -233,13 +244,13 @@ async function sweepExpired(db: D1Database) {
     await db.prepare("UPDATE certificates SET status = 'expired' WHERE id = ?").bind(c.id).run();
     await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "expire", refId: c.id,
       payload: { sla_deadline: c.sla_deadline, trace_id: c.trace_id ?? null } });
-    await alert(db, c.agent_id, c.parent_id, "sla_expired", `証明書 ${c.id} が納期タイムアウトで自動無効化されました`);
+    await alert(db, c.agent_id, c.parent_id, "sla_expired", `証明書 ${c.id} が納期タイムアウトで自動無効化されました`, webhookUrl);
   }
   return overdue.length;
 }
 
-async function runAudit(db: D1Database) {
-  await sweepExpired(db);
+async function runAudit(db: D1Database, webhookUrl?: string) {
+  await sweepExpired(db, webhookUrl);
   const { results: pending } = await db.prepare(
     "SELECT * FROM certificates WHERE status = 'completed' AND settled_at IS NULL"
   ).all<CertRow>();
@@ -269,7 +280,7 @@ async function runAudit(db: D1Database) {
       violations++;
       await db.prepare("UPDATE certificates SET status = 'cancelled' WHERE id = ?").bind(c.id).run();
       const agent = await getAgent(db, c.agent_id);
-      if (agent) await recordViolation(db, agent, c.id, "settlement-time audit failed (log tampering or chain break)");
+      if (agent) await recordViolation(db, agent, c.id, "settlement-time audit failed (log tampering or chain break)", webhookUrl);
       await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_fail", refId: c.id,
         payload: { stage: "settlement", chain_ok: chain.ok } });
     } else {
@@ -283,7 +294,7 @@ async function runAudit(db: D1Database) {
         violations++;
         await db.prepare("UPDATE certificates SET status = 'cancelled' WHERE id = ?").bind(c.id).run();
         const agent = await getAgent(db, c.agent_id);
-        if (agent) await recordViolation(db, agent, c.id, "strict-audit settlement check failed (missing strict_audit log)");
+        if (agent) await recordViolation(db, agent, c.id, "strict-audit settlement check failed (missing strict_audit log)", webhookUrl);
         await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "audit_fail", refId: c.id,
           payload: { stage: "settlement_strict", reason: "strict_audit log missing", trace_id: c.trace_id ?? null } });
       } else {
@@ -530,7 +541,7 @@ app.post("/v1/payments/request", async (c) => {
   const db = c.env.DB;
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
-  await sweepExpired(db); // lazy SLA sweep (no setInterval on Workers)
+  await sweepExpired(db, c.env.ALERT_WEBHOOK_URL); // lazy SLA sweep (no setInterval on Workers)
   const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
@@ -681,7 +692,7 @@ app.post("/v1/payments/request", async (c) => {
             payload: { trace_id: traceId, verdict: "suspicious", stage1: first || "error", escalated: needsStage2 },
           });
           await alert(db, agent.id, agent.parent_id, "ai_fraud",
-            `Workers AIが証明書 ${certId} を不正送金の疑いと判定し自動フリーズしました`);
+            `Workers AIが証明書 ${certId} を不正送金の疑いと判定し自動フリーズしました`, c.env.ALERT_WEBHOOK_URL);
         }
       }
     } catch (e) {
@@ -696,7 +707,7 @@ app.post("/v1/payments/request", async (c) => {
 
   if (rateHit) {
     await alert(db, agent.id, agent.parent_id, "rate_limit",
-      `同一取引相手への10秒以内${pairCount}回目のリクエストを検知し証明書 ${certId} をフリーズしました（要検査）`);
+      `同一取引相手への10秒以内${pairCount}回目のリクエストを検知し証明書 ${certId} をフリーズしました（要検査）`, c.env.ALERT_WEBHOOK_URL);
     return c.json({ certificate_id: certId, status: "frozen", reason: "rate_limit", message: "parent approval required", trace_id: traceId }, 202);
   }
   return c.json({
@@ -727,7 +738,7 @@ app.post("/v1/payments/:id/complete", async (c) => {
     await db.prepare("UPDATE certificates SET status = 'cancelled' WHERE id = ?").bind(cert.id).run();
     await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "audit_fail", refId: cert.id,
       payload: { stage: "completion", expected: cert.parent_instruction_hash, got: instruction_hash_echo ?? null } });
-    await recordViolation(db, agent, cert.id, "instruction hash mismatch at completion (possible injection/tampering)");
+    await recordViolation(db, agent, cert.id, "instruction hash mismatch at completion (possible injection/tampering)", c.env.ALERT_WEBHOOK_URL);
     return c.json({ error: "audit failed: instruction hash mismatch", certificate_id: cert.id }, 422);
   }
 
@@ -790,7 +801,7 @@ app.post("/v1/deposits/quote", async (c) => {
 app.get("/v1/settlement/queue", async (c) => {
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const db = c.env.DB;
-  await sweepExpired(db);
+  await sweepExpired(db, c.env.ALERT_WEBHOOK_URL);
   const { results } = await db.prepare(
     "SELECT id, agent_id, amount_micro_usdc, currency, job_type, sla_deadline, created_at, payment_fee_micro_usdc FROM certificates WHERE status = 'completed' AND settled_at IS NULL ORDER BY created_at"
   ).all<CertRow>();
@@ -811,7 +822,7 @@ app.get("/v1/settlement/queue", async (c) => {
 
 app.post("/v1/audit/run", async (c) => {
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
-  return c.json(await runAudit(c.env.DB));
+  return c.json(await runAudit(c.env.DB, c.env.ALERT_WEBHOOK_URL));
 });
 
 // ---------- on-chain settlement bridge ----------
@@ -1059,7 +1070,7 @@ app.post("/v1/admin/blacklist", async (c) => {
     if (newScore !== ag.score)
       await setScore(db, aid, newScore, "blacklist", cert?.id, { delta: newScore - ag.score, reason: reason ?? "blacklist cascade" });
     await db.prepare("UPDATE agents SET status = 'locked' WHERE id = ?").bind(aid).run();
-    await alert(db, aid, ag.parent_id, "blacklist", `ブラックリスト連鎖：${maskPayee(address)} に関連するためロック（score → ${newScore}）`);
+    await alert(db, aid, ag.parent_id, "blacklist", `ブラックリスト連鎖：${maskPayee(address)} に関連するためロック（score → ${newScore}）`, c.env.ALERT_WEBHOOK_URL);
   }
   await appendLog(db, {
     agentId: "system", kind: "blacklist", refId: cert?.id ?? null,
@@ -1290,4 +1301,19 @@ app.all("*", (c) => {
   return c.env.ASSETS.fetch(c.req.raw);
 });
 
-export default app;
+export default {
+  fetch: (req: Request, env: Env, ctx: ExecutionContext) => app.fetch(req, env, ctx),
+
+  // Daily cron (see wrangler.toml [triggers]): SLA sweep + settlement audit +
+  // purge ephemeral tables (nonces, rate_events) so D1 stays lean.
+  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil((async () => {
+      await sweepExpired(env.DB, env.ALERT_WEBHOOK_URL);
+      const r = await runAudit(env.DB, env.ALERT_WEBHOOK_URL);
+      const t = nowSec();
+      await env.DB.prepare("DELETE FROM nonces WHERE created_at < ?").bind(t - 86400).run();
+      await env.DB.prepare("DELETE FROM rate_events WHERE created_at < ?").bind(t - 86400).run();
+      console.log("scheduled: audit", JSON.stringify(r));
+    })());
+  },
+};

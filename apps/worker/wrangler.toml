@@ -32,3 +32,7 @@ migrations_dir = "migrations"
 # Workers AI binding for real-time fraud screening
 [ai]
 binding = "AI"
+
+# Daily maintenance: SLA sweep, settlement audit, ephemeral-table purge
+[triggers]
+crons = ["17 3 * * *"]
