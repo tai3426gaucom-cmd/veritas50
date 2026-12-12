@@ -30,6 +30,8 @@ import { ethers } from "hardhat";
  *   ESCROW_ADDRESS          VeritasEscrow contract address (required)
  *   USDC_ADDRESS            override; else canonical USDC per chainId
  *   BATCH_SIZE              certs per batchSettle tx (default 20)
+ *   CERT_IDS                comma-separated certificate ids to settle only
+ *                           those (default: whole queue)
  *   STRICT_AUDIT_FEE_BPS    audit fee for strict_audit certs (default 0)
  *   DRY_RUN=1               print the plan without sending transactions
  *
@@ -43,6 +45,7 @@ const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "dev-parent-token";
 const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "dev-master-token";
 const ESCROW_ADDRESS = process.env.ESCROW_ADDRESS ?? "";
 const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE ?? 20));
+const CERT_IDS = (process.env.CERT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const STRICT_AUDIT_FEE_BPS = Number(process.env.STRICT_AUDIT_FEE_BPS ?? 0);
 const DRY_RUN = process.env.DRY_RUN === "1";
 
@@ -111,7 +114,9 @@ async function main() {
   console.log(`api=${API_URL} escrow=${ESCROW_ADDRESS}`);
 
   const queue = await apiGet("/v1/settlement/chain-queue", PARENT_TOKEN);
-  const certs: ChainQueueCert[] = queue.certificates ?? [];
+  const certs: ChainQueueCert[] = (queue.certificates ?? [])
+    .filter((c) => CERT_IDS.length === 0 || CERT_IDS.includes(c.id));
+  if (CERT_IDS.length) console.log(`CERT_IDS filter: ${CERT_IDS.join(", ")}`);
   console.log(`chain-queue: ${certs.length} audit-cleared certificate(s) awaiting on-chain settlement`);
   if (certs.length === 0) return;
 
