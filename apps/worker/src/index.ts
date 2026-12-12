@@ -560,10 +560,12 @@ app.post("/v1/agents/register", async (c) => {
   if (developer_id) {
     const dev = await db.prepare("SELECT id FROM entities WHERE id = ? AND kind = 'developer'").bind(developer_id).first();
     if (!dev) return c.json({ error: "developer_id not found (register via /v1/entities first)" }, 400);
-    // cap: max 10 agents per developer entity
+    // cap: per-developer agent limit (default 10; Pro plans raise max_agents)
+    const devEnt = await db.prepare("SELECT max_agents FROM entities WHERE id = ?").bind(developer_id).first<{ max_agents: number }>();
     const devCount = await db.prepare("SELECT COUNT(*) c FROM agents WHERE developer_id = ?").bind(developer_id).first<{ c: number }>();
-    if ((devCount?.c ?? 0) >= 10)
-      return c.json({ error: "developer agent limit reached (max 10)" }, 403);
+    const maxAgents = devEnt?.max_agents ?? 10;
+    if ((devCount?.c ?? 0) >= maxAgents)
+      return c.json({ error: `Agent limit reached (max ${maxAgents} on Free tier). Upgrade to Pro plan or contact support to unlock more agents.` }, 403);
   }
   const id = newId("agt");
   const secret = randomSecret();
