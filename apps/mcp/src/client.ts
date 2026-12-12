@@ -4,6 +4,7 @@ const API_URL = process.env.VERITAS50_API_URL ?? "http://localhost:8787";
 const AGENT_ID = process.env.VERITAS_AGENT_ID ?? "";
 const SECRET = process.env.VERITAS_HMAC_SECRET ?? "";
 const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "dev-parent-token";
+const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "";
 
 const sha256Hex = (s: string) => createHash("sha256").update(s).digest("hex");
 const hmacHex = (secret: string, s: string) => createHmac("sha256", secret).update(s).digest("hex");
@@ -13,7 +14,8 @@ export class VeritasClient {
     private baseUrl = API_URL,
     private agentId = AGENT_ID,
     private secret = SECRET,
-    private parentToken = PARENT_TOKEN
+    private parentToken = PARENT_TOKEN,
+    private masterToken = MASTER_TOKEN
   ) {}
 
   private sign(method: string, path: string, bodyStr: string) {
@@ -47,6 +49,22 @@ export class VeritasClient {
       body: method === "GET" ? undefined : bodyStr,
     });
     return { status: res.status, data: (await res.json().catch(() => null)) as T };
+  }
+
+  async master<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+    if (!this.masterToken) throw new Error("VERITAS_MASTER_TOKEN not set");
+    const bodyStr = body !== undefined ? JSON.stringify(body) : "";
+    const res = await fetch(this.baseUrl + path, {
+      method,
+      headers: { "content-type": "application/json", "x-veritas-master-token": this.masterToken },
+      body: method === "GET" ? undefined : bodyStr,
+    });
+    return { status: res.status, data: (await res.json().catch(() => null)) as T };
+  }
+
+  async publicVerify(certId: string) {
+    const res = await fetch(`${this.baseUrl}/v1/certificates/${certId}/verify`);
+    return { status: res.status, data: await res.json() };
   }
 
   // unsigned helpers

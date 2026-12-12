@@ -128,5 +128,119 @@ server.tool(
   async ({ agent_id }) => json(await client.publicScore(agent_id))
 );
 
+// ---------- trust graph & operations tools ----------
+
+server.tool(
+  "veritas_create_entity",
+  "(Parent) Register a developer or operator entity (separate reputation track from agents).",
+  { kind: z.enum(["developer", "operator"]), name: z.string(), meta: z.record(z.unknown()).optional() },
+  async (args) => json(await client.parent("POST", "/v1/entities", args))
+);
+
+server.tool(
+  "veritas_list_entities",
+  "(Parent) List developer/operator entities.",
+  {},
+  async () => json(await client.parent("GET", "/v1/entities"))
+);
+
+server.tool(
+  "veritas_entity_score",
+  "(Parent) Get an entity's reputation score, rank and history.",
+  { entity_id: z.string() },
+  async ({ entity_id }) => json(await client.parent("GET", `/v1/entities/${entity_id}/score`))
+);
+
+server.tool(
+  "veritas_create_relation",
+  "(Parent) Record a relationship between agents/entities: created_by, managed_by, parent_of, delegated_to, traded_with.",
+  {
+    src_id: z.string(), dst_id: z.string(),
+    kind: z.enum(["created_by", "managed_by", "parent_of", "delegated_to", "traded_with"]),
+    evidence_ref: z.string().optional(), valid_to: z.number().optional(),
+  },
+  async (args) => json(await client.parent("POST", "/v1/relations", args))
+);
+
+server.tool(
+  "veritas_agent_relations",
+  "(Parent) List all relationships touching an agent/entity ID.",
+  { id: z.string() },
+  async ({ id }) => json(await client.parent("GET", `/v1/agents/${id}/relations`))
+);
+
+server.tool(
+  "veritas_agent_risk",
+  "(Parent) Read-only fraud-network risk signals for an agent (shared developer/pubkey/parent, disputes, investigations). Never auto-penalizes.",
+  { agent_id: z.string() },
+  async ({ agent_id }) => json(await client.parent("GET", `/v1/agents/${agent_id}/risk`))
+);
+
+server.tool(
+  "veritas_cert_balance",
+  "(Parent) Internal ledger: allocatable value of an inspection-pending certificate (no funds move).",
+  { certificate_id: z.string() },
+  async ({ certificate_id }) => json(await client.parent("GET", `/v1/certificates/${certificate_id}/balance`))
+);
+
+server.tool(
+  "veritas_cert_allocate",
+  "(Parent) Allocate part of a pending certificate's value to another trade. Idempotent via alloc_key; max 90% of face value.",
+  {
+    certificate_id: z.string(),
+    amount_micro_usdc: z.number().int().positive(),
+    to_ref: z.string().describe("Counterparty agent id or child certificate id"),
+    alloc_key: z.string().describe("Idempotency key — same key never double-allocates"),
+    expires_at: z.number().optional(),
+  },
+  async ({ certificate_id, ...body }) => json(await client.parent("POST", `/v1/certificates/${certificate_id}/allocate`, body))
+);
+
+server.tool(
+  "veritas_cert_void_allocation",
+  "(Parent) Void a single allocation, returning its value to the certificate's pool.",
+  { certificate_id: z.string(), allocation_id: z.string(), reason: z.string().optional() },
+  async ({ certificate_id, allocation_id, ...body }) =>
+    json(await client.parent("POST", `/v1/certificates/${certificate_id}/allocations/${allocation_id}/void`, body))
+);
+
+server.tool(
+  "veritas_verify_certificate",
+  "Public third-party verification of a certificate (no auth): status, hashes, audit-log hash.",
+  { certificate_id: z.string() },
+  async ({ certificate_id }) => json(await client.publicVerify(certificate_id))
+);
+
+server.tool(
+  "veritas_review_certificate",
+  "(Master) Operator review of a pending_review certificate: release→back to settlement, reject→rejected+void+penalty.",
+  {
+    certificate_id: z.string(),
+    action: z.enum(["release", "reject"]),
+    reason: z.string().optional(),
+  },
+  async ({ certificate_id, ...body }) => json(await client.master("POST", `/v1/certificates/${certificate_id}/review`, body))
+);
+
+server.tool(
+  "veritas_create_investigation",
+  "(Master) Open an investigation (warning|hold|confirmed). 'confirmed' requires a prior 'hold' and triggers evidence-based penalties.",
+  {
+    subject_type: z.enum(["agent", "entity", "certificate"]),
+    subject_id: z.string(),
+    stage: z.enum(["warning", "hold", "confirmed"]),
+    reason: z.string().optional(),
+    evidence: z.record(z.unknown()).optional(),
+  },
+  async (args) => json(await client.master("POST", "/v1/investigations", args))
+);
+
+server.tool(
+  "veritas_list_investigations",
+  "(Parent) List investigations (fraud review pipeline).",
+  {},
+  async () => json(await client.parent("GET", "/v1/investigations"))
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
