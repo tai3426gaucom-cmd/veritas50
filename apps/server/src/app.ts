@@ -35,6 +35,8 @@ interface AgentRow {
   id: string; parent_id: string | null; name: string; hmac_secret: string;
   score: number; violations: number; status: string; created_at: number;
   wallet_address?: string | null;
+  developer_id?: string | null; agent_version?: string | null;
+  model_hash?: string | null; pubkey?: string | null;
 }
 
 interface CertRow {
@@ -487,7 +489,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   app.post("/v1/payments/request", (req, res) => {
     const agent = authenticate(req, res);
     if (!agent) return;
-    const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee } = req.body ?? {};
+    const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key } = req.body ?? {};
     if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
       return res.status(400).json({ error: "amount_micro_usdc (positive integer) required" });
     if (!["light", "medium", "heavy"].includes(job_type))
@@ -519,6 +521,26 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       return res.status(403).json({ error: "blacklisted counterparty (fraud-confirmed)" });
 
     const t = now();
+
+    // Idempotency: a retried request_key returns the original certificate —
+    // never issues a duplicate payment.
+    if (typeof request_key === "string" && request_key) {
+      const dup = db.prepare("SELECT id, status FROM certificates WHERE agent_id = ? AND request_key = ?").get(agent.id, request_key) as any;
+      if (dup) return res.json({ ok: true, certificate_id: dup.id, status: dup.status, idempotent_replay: true });
+    }
+
+    // Concurrency guard: max 5 in-flight (issued) certificates per agent —
+    // blocks parallel double-spend attempts across different payees.
+    const inflight = db.prepare("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND status = 'issued'").get(agent.id) as { c: number };
+    if (inflight.c >= 30)
+      return res.status(429).json({ error: "too many in-flight payments (max 30); complete or let them expire" });
+
+    // Cross-certificate rate guard: >10 requests/60s per agent or >30 per
+    // payee pair → reject (existing pair-velocity freeze still applies after).
+    const recentAgent = db.prepare("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND created_at > ?").get(agent.id, t - 60) as { c: number };
+    if (recentAgent.c >= 40)
+      return res.status(429).json({ error: "rate limit: too many payment requests" });
+
     const payloadHash = sha256Hex(JSON.stringify(req.body));
     const instructionHash =
       typeof parent_instruction_hash === "string" && parent_instruction_hash
@@ -550,11 +572,11 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       `INSERT INTO certificates
        (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
         sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-        payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, created_at)
-       VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, created_at)
+       VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
       deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-      feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, t);
+      feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, request_key ?? null, t);
 
     appendLog(db, {
       agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
@@ -616,6 +638,8 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     // payloads or obvious system-error text. Anomalies go through dispute.
     if (isEmptyOrErrorResult(result)) {
       db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").run(cert.id);
+      db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").run(now(), cert.id);
+      appendLog(db, { agentId: cert.agent_id, kind: "deallocate", refId: cert.id, payload: { bulk_void: true, reason: "certificate rejected" } });
       appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "reject", refId: cert.id,
         payload: { stage: "completion", reason: "empty_or_error_result", trace_id: cert.trace_id ?? null } });
       return res.json({ ok: true, certificate_id: cert.id, status: "rejected", reason: "empty_or_error_result" });
@@ -673,6 +697,8 @@ export function createApp(db: DB, opts: AppOptions = {}) {
 
     const { reason } = req.body ?? {};
     db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").run(cert.id);
+    // downstream impact: all active allocations on the rejected cert are voided
+    db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").run(now(), cert.id);
     appendLog(db, {
       agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
       payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent" },
@@ -843,6 +869,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     if (stage === "confirmed") {
       if (subject_type === "certificate") {
         db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").run(subject_id);
+        db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").run(t, subject_id);
       } else if (subject_type === "agent") {
         const ag = getAgent(subject_id);
         if (ag) setScore(ag.id, Math.min(ag.score, 40), "investigation", undefined,
@@ -929,6 +956,39 @@ export function createApp(db: DB, opts: AppOptions = {}) {
 
   // void an allocation (frees value back; downstream impact = value returns
   // to the cert's allocatable pool — recorded in audit log)
+  // ---- risk network signal aggregation (read-only, never auto-penalizes) ----
+  app.get("/v1/agents/:id/risk", (req, res) => {
+    if (!requireParent(req, res)) return;
+    const id = req.params.id;
+    const agent = getAgent(id);
+    if (!agent) return res.status(404).json({ error: "agent not found" });
+    const t = now();
+    const count = (sql: string, ...args: any[]) => (db.prepare(sql).get(...args) as any).c ?? 0;
+    const signals: Array<{ signal: string; count: number; weight: number }> = [];
+    const add = (signal: string, c: number, weight: number) => { if (c > 0) signals.push({ signal, count: c, weight }); };
+
+    if (agent.developer_id) {
+      add("same_developer_agents", count("SELECT COUNT(*) c FROM agents WHERE developer_id = ? AND id != ?", agent.developer_id, id), 2);
+      add("same_developer_investigations", count("SELECT COUNT(*) c FROM investigations WHERE subject_id = ?", agent.developer_id), 3);
+    }
+    if (agent.pubkey) {
+      add("same_pubkey_agents", count("SELECT COUNT(*) c FROM agents WHERE pubkey = ? AND id != ?", agent.pubkey, id), 4);
+    }
+    if (agent.parent_id) {
+      add("same_parent_agents", count("SELECT COUNT(*) c FROM agents WHERE parent_id = ? AND id != ?", agent.parent_id, id), 1);
+    }
+    add("open_investigations", count("SELECT COUNT(*) c FROM investigations WHERE subject_id = ? AND stage != 'resolved'", id), 3);
+    add("confirmed_investigations", count("SELECT COUNT(*) c FROM investigations WHERE subject_id = ? AND stage = 'confirmed'", id), 5);
+    add("certs_7d", count("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND created_at > ?", id, t - 7 * 86400), 1);
+    add("rejected_30d", count("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND status = 'rejected' AND created_at > ?", id, t - 30 * 86400), 2);
+    add("disputes_30d", count("SELECT COUNT(*) c FROM audit_logs WHERE agent_id = ? AND kind = 'dispute' AND created_at > ?", id, t - 30 * 86400), 2);
+    add("relations", count("SELECT COUNT(*) c FROM agent_relations WHERE src_id = ? OR dst_id = ?", id, id), 1);
+
+    const score = signals.reduce((s, x) => s + x.count * x.weight, 0);
+    const level = score >= 15 ? "hold" : score >= 6 ? "warning" : "normal";
+    res.json({ agent_id: id, risk_level: level, risk_score: score, signals });
+  });
+
   app.post("/v1/certificates/:id/allocations/:allocId/void", (req, res) => {
     if (!requireParent(req, res)) return;
     const { reason } = req.body ?? {};

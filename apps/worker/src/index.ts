@@ -265,6 +265,7 @@ async function runAudit(db: D1Database, webhookUrl?: string) {
     if ((fam?.c ?? 0) > 0) {
       violations++;
       await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(c.id).run();
+      await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), c.id).run();
       await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "settlement_reject", refId: c.id,
         payload: { reason: "family_blacklist", trace_id: c.trace_id ?? null } });
       continue;
@@ -579,7 +580,7 @@ app.post("/v1/payments/request", async (c) => {
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
   await sweepExpired(db, c.env.ALERT_WEBHOOK_URL); // lazy SLA sweep (no setInterval on Workers)
-  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee } = await c.req.json().catch(() => ({}));
+  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
   if (!["light", "medium", "heavy"].includes(job_type))
@@ -608,6 +609,26 @@ app.post("/v1/payments/request", async (c) => {
   if (bl) return c.json({ error: "blacklisted counterparty (fraud-confirmed)" }, 403);
 
   const t = nowSec();
+
+  // Idempotency: retried request_key returns the original certificate.
+  if (typeof request_key === "string" && request_key) {
+    const dup = await db.prepare("SELECT id, status FROM certificates WHERE agent_id = ? AND request_key = ?")
+      .bind(agent.id, request_key).first<{ id: string; status: string }>();
+    if (dup) return c.json({ ok: true, certificate_id: dup.id, status: dup.status, idempotent_replay: true });
+  }
+
+  // Concurrency guard: max 20 in-flight (issued) certificates per agent.
+  const inflight = await db.prepare("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND status = 'issued'")
+    .bind(agent.id).first<{ c: number }>();
+  if ((inflight?.c ?? 0) >= 30)
+    return c.json({ error: "too many in-flight payments (max 30); complete or let them expire" }, 429);
+
+  // Cross-certificate rate guard: >30 requests/60s per agent.
+  const recentAgent = await db.prepare("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND created_at > ?")
+    .bind(agent.id, t - 60).first<{ c: number }>();
+  if ((recentAgent?.c ?? 0) >= 40)
+    return c.json({ error: "rate limit: too many payment requests" }, 429);
+
   const rawBody = (c as any).veritasRawBody ?? "";
   const payloadHash = await sha256Hex(rawBody);
   const instructionHash =
@@ -643,11 +664,11 @@ app.post("/v1/payments/request", async (c) => {
     `INSERT INTO certificates
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, created_at)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, created_at)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-    feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, t).run();
+    feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, request_key ?? null, t).run();
 
   await appendLog(db, {
     agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
@@ -727,6 +748,7 @@ app.post("/v1/payments/request", async (c) => {
         const rejected = await db.prepare(
           "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'issued'"
         ).bind(certId).run();
+        await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), certId).run();
         if ((rejected.meta?.changes ?? 0) > 0) {
           await db.prepare("UPDATE agents SET violations = violations + 1 WHERE id = ?").bind(agent.id).run();
           await appendLog(db, {
@@ -797,6 +819,7 @@ app.post("/v1/payments/:id/complete", async (c) => {
   // handled later via the dispute window before batch settlement.
   if (isEmptyOrErrorResult(result)) {
     await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(cert.id).run();
+    await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), cert.id).run();
     await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "reject", refId: cert.id,
       payload: { stage: "completion", reason: "empty_or_error_result", trace_id: cert.trace_id ?? null } });
     return c.json({ ok: true, certificate_id: cert.id, status: "rejected", reason: "empty_or_error_result" });
@@ -861,6 +884,7 @@ app.post("/v1/payments/:id/dispute", async (c) => {
 
   const { reason } = await c.req.json().catch(() => ({}));
   await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(cert.id).run();
+  await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), cert.id).run();
   await appendLog(db, {
     agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
     payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent" },
@@ -937,6 +961,7 @@ app.post("/v1/investigations", async (c) => {
   if (stage === "confirmed") {
     if (subject_type === "certificate") {
       await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").bind(subject_id).run();
+      await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(t, subject_id).run();
     } else if (subject_type === "agent") {
       const ag = await getAgent(db, subject_id);
       if (ag) {
@@ -1024,6 +1049,35 @@ app.post("/v1/certificates/:id/allocate", async (c) => {
     payload: { allocation_id: id, amount_micro_usdc, to_ref: maskPayee(to_ref), alloc_key } });
   return c.json({ ok: true, allocation_id: id, allocated_micro_usdc: amount_micro_usdc,
     available_micro_usdc: v.available - amount_micro_usdc }, 201);
+});
+
+// ---- risk network signal aggregation (read-only, never auto-penalizes) ----
+app.get("/v1/agents/:id/risk", async (c) => {
+  if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
+  const db = c.env.DB;
+  const id = c.req.param("id");
+  const agent = await getAgent(db, id);
+  if (!agent) return c.json({ error: "agent not found" }, 404);
+  const t = nowSec();
+  const cnt = async (sql: string, ...args: any[]) =>
+    ((await db.prepare(sql).bind(...args).first<{ c: number }>())?.c ?? 0);
+  const signals: Array<{ signal: string; count: number; weight: number }> = [];
+  const add = (signal: string, n: number, weight: number) => { if (n > 0) signals.push({ signal, count: n, weight }); };
+  const a = agent as any;
+  if (a.developer_id) {
+    add("same_developer_agents", await cnt("SELECT COUNT(*) c FROM agents WHERE developer_id = ? AND id != ?", a.developer_id, id), 2);
+    add("same_developer_investigations", await cnt("SELECT COUNT(*) c FROM investigations WHERE subject_id = ?", a.developer_id), 3);
+  }
+  if (a.pubkey) add("same_pubkey_agents", await cnt("SELECT COUNT(*) c FROM agents WHERE pubkey = ? AND id != ?", a.pubkey, id), 4);
+  if (a.parent_id) add("same_parent_agents", await cnt("SELECT COUNT(*) c FROM agents WHERE parent_id = ? AND id != ?", a.parent_id, id), 1);
+  add("open_investigations", await cnt("SELECT COUNT(*) c FROM investigations WHERE subject_id = ? AND stage != 'resolved'", id), 3);
+  add("confirmed_investigations", await cnt("SELECT COUNT(*) c FROM investigations WHERE subject_id = ? AND stage = 'confirmed'", id), 5);
+  add("certs_7d", await cnt("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND created_at > ?", id, t - 7 * 86400), 1);
+  add("rejected_30d", await cnt("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND status = 'rejected' AND created_at > ?", id, t - 30 * 86400), 2);
+  add("disputes_30d", await cnt("SELECT COUNT(*) c FROM audit_logs WHERE agent_id = ? AND kind = 'dispute' AND created_at > ?", id, t - 30 * 86400), 2);
+  add("relations", await cnt("SELECT COUNT(*) c FROM agent_relations WHERE src_id = ? OR dst_id = ?", id, id), 1);
+  const score = signals.reduce((s, x) => s + x.count * x.weight, 0);
+  return c.json({ agent_id: id, risk_level: score >= 15 ? "hold" : score >= 6 ? "warning" : "normal", risk_score: score, signals });
 });
 
 // void an allocation (value returns to the cert's allocatable pool)

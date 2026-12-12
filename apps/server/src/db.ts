@@ -220,6 +220,7 @@ function migrate(db: DB) {
     "ALTER TABLE entities ADD COLUMN score REAL NOT NULL DEFAULT 50",
     "ALTER TABLE entities ADD COLUMN violations INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE cert_allocations ADD COLUMN expires_at INTEGER",
+    "ALTER TABLE certificates ADD COLUMN request_key TEXT",
   ]) {
     try { db.exec(sql); } catch { /* column already exists */ }
   }
