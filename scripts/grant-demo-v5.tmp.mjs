@@ -192,7 +192,7 @@ await page.locator(".modal-head .secondary").click().catch(() => {});
 await sub("Register. Earn trust. Get paid — guaranteed.");
 await sleep(4000);
 
-await page.screenshot({ path: join(root, "grant-demo-v3-last-frame.png") });
+await page.screenshot({ path: join(root, "grant-demo-v5-last-frame.png") });
 await context.close();
 await browser.close();
 
