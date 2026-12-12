@@ -9,7 +9,8 @@
     "db:create": "wrangler d1 create veritas50-db",
     "db:migrate:local": "wrangler d1 migrations apply veritas50-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply veritas50-db --remote",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:smoke": "node test/smoke.mjs"
   },
   "dependencies": {
     "hono": "^4.7.0"
