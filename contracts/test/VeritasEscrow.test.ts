@@ -30,6 +30,8 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
     );
     await usdc.mint(owner.address, 1_000n * MICRO);
     await usdc.connect(owner).approve(await escrow.getAddress(), ethers.MaxUint256);
+    // lift default safety caps for unit tests; dedicated cap tests set them explicitly
+    await escrow.setLimits(1_000n * MICRO, 10_000n * MICRO);
   });
 
   const certId = (n: number) => ethers.keccak256(ethers.toUtf8Bytes(`cert-${n}`));
@@ -151,6 +153,26 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
     const u = oracleSig(certId(9), ACT_SETTLE);
     await expect(escrow.approveCertificate(certId(9), ACT_SETTLE, u.v, u.r, u.s))
       .to.be.revertedWithCustomError(escrow, "UnknownCertificate");
+  });
+
+  it("safety caps: maxTxAmount enforced at registration, adjustable by owner", async () => {
+    await escrow.setLimits(5n * MICRO, 0); // cap 5 USDC/tx
+    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 6n * MICRO, 0, deadline()))
+      .to.be.revertedWithCustomError(escrow, "ExceedsMaxTxAmount");
+    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 5n * MICRO, 0, deadline());
+    await escrow.setLimits(10n * MICRO, 0); // owner can raise the cap
+    await escrow.registerCertificate(certId(3), payer.address, payeeA.address, 6n * MICRO, 0, deadline());
+  });
+
+  it("safety caps: maxTvlCap enforced at fund, non-owner cannot change", async () => {
+    await escrow.setLimits(0, 10n * MICRO); // TVL cap 10 USDC
+    await expect(escrow.connect(stranger).setLimits(1n, 1n))
+      .to.be.revertedWithCustomError(escrow, "NotOwner");
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    await escrow.connect(payer).fund(9n * MICRO);
+    await expect(escrow.connect(payer).fund(2n * MICRO)) // 9+2 > 10
+      .to.be.revertedWithCustomError(escrow, "ExceedsTvlCap");
   });
 
   it("owner has NO usdc withdrawal path; recoverToken excludes USDC", async () => {

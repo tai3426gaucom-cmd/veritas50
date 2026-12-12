@@ -36,6 +36,9 @@ contract VeritasEscrow {
     // ---- constants ----
     uint16 public constant SPECIAL_FEE_BPS = 1500; // 15% — confirmed-fraud audit fee
     uint256 public constant BPS = 10_000;
+    // Safety caps (owner-adjustable for ops/multisig; defaults sized for testnet)
+    uint256 public constant DEFAULT_MAX_TX_AMOUNT = 5 * 1e6;   // 5 USDC per certificate
+    uint256 public constant DEFAULT_MAX_TVL_CAP = 100 * 1e6;   // 100 USDC total escrow balance
     uint8 public constant ACT_SETTLE = 1;
     uint8 public constant ACT_VOID = 2;
     uint8 public constant ACT_SLASH = 3;
@@ -59,6 +62,9 @@ contract VeritasEscrow {
     mapping(bytes32 => Certificate) public certificates;
     // oracle approvals: approvals[certId][action] = true once signed
     mapping(bytes32 => mapping(uint8 => bool)) public approvals;
+    // safety caps — owner/multisig adjustable, enforced at register + fund
+    uint256 public maxTxAmount;
+    uint256 public maxTvlCap;
     bool private _locked;
 
     event CertificateRegistered(bytes32 indexed certId, address indexed payer, address indexed payee, uint256 amount, uint16 feeBps, uint64 deadline);
@@ -69,6 +75,7 @@ contract VeritasEscrow {
     event PoolFunded(uint256 amount);
     event FeeRecipientUpdated(address indexed previous, address indexed next);
     event OracleUpdated(address indexed previous, address indexed next);
+    event LimitsUpdated(uint256 maxTxAmount, uint256 maxTvlCap);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     error NotOwner();
@@ -82,6 +89,8 @@ contract VeritasEscrow {
     error DeadlineInPast();
     error BadAction();
     error BadFeeBps(uint16 feeBps);
+    error ExceedsMaxTxAmount(uint256 amount, uint256 cap);
+    error ExceedsTvlCap(uint256 balanceAfter, uint256 cap);
     error LengthMismatch();
     error InsufficientBalance(uint256 available, uint256 required);
     error ZeroAddress();
@@ -107,6 +116,8 @@ contract VeritasEscrow {
         owner = _owner;
         oracle = _oracle;
         feeRecipient = _feeRecipient;
+        maxTxAmount = DEFAULT_MAX_TX_AMOUNT;
+        maxTvlCap = DEFAULT_MAX_TVL_CAP;
         emit OwnershipTransferred(address(0), _owner);
         emit OracleUpdated(address(0), _oracle);
         emit FeeRecipientUpdated(address(0), _feeRecipient);
@@ -127,6 +138,7 @@ contract VeritasEscrow {
     ) external onlyOwner {
         if (payer == address(0) || payee == address(0)) revert ZeroAddress();
         if (amountMicroUsdc == 0) revert ZeroAmount();
+        if (amountMicroUsdc > maxTxAmount) revert ExceedsMaxTxAmount(amountMicroUsdc, maxTxAmount);
         if (feeBps != 0 && feeBps != SPECIAL_FEE_BPS) revert BadFeeBps(feeBps);
         if (deadline <= block.timestamp) revert DeadlineInPast();
         if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);
@@ -140,6 +152,8 @@ contract VeritasEscrow {
     /// @notice Fund the escrow with USDC for upcoming settlements (permissionless).
     function fund(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        uint256 balanceAfter = usdc.balanceOf(address(this)) + amount;
+        if (balanceAfter > maxTvlCap) revert ExceedsTvlCap(balanceAfter, maxTvlCap);
         emit PoolFunded(amount);
         require(usdc.transferFrom(msg.sender, address(this), amount), "USDC transferFrom failed");
     }
@@ -241,6 +255,14 @@ contract VeritasEscrow {
         if (token == address(0) || to == address(0)) revert ZeroAddress();
         if (token == address(usdc)) revert ZeroAddress();
         require(IERC20(token).transfer(to, amount), "recover failed");
+    }
+
+    /// @notice Adjust the safety caps (owner or future multisig). Pass 0 to
+    ///         keep the current value for a field.
+    function setLimits(uint256 newMaxTxAmount, uint256 newTvlCap) external onlyOwner {
+        if (newMaxTxAmount != 0) maxTxAmount = newMaxTxAmount;
+        if (newTvlCap != 0) maxTvlCap = newTvlCap;
+        emit LimitsUpdated(maxTxAmount, maxTvlCap);
     }
 
     function setOracle(address newOracle) external onlyOwner {
