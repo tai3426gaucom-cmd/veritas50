@@ -236,6 +236,17 @@ async function recordViolation(db: D1Database, agent: AgentRow, refId: string, r
   }
 }
 
+// Flat -5 penalty (floor 1) to every agent owned by a developer entity.
+async function applyDeveloperPenalty(db: D1Database, developerId: string, refId: string, reason: string) {
+  const { results: sibs } = await db.prepare("SELECT id, score FROM agents WHERE developer_id = ?").bind(developerId)
+    .all<{ id: string; score: number }>();
+  for (const s of sibs ?? []) {
+    const ns = Math.max(1, s.score - 5);
+    if (ns !== s.score)
+      await setScore(db, s.id, ns, "developer_group_penalty", refId, { delta: ns - s.score, reason });
+  }
+}
+
 // Void all active allocations on a cert AND cascade: any child certificate
 // funded via those allocations (to_ref = child cert id) is frozen and its own
 // allocations voided recursively. History is preserved (voided_at only).
@@ -968,16 +979,157 @@ app.post("/v1/payments/:id/dispute", async (c) => {
     return c.json({ error: `cannot dispute from status ${cert.status}` }, 409);
 
   const { reason } = await c.req.json().catch(() => ({}));
-  const newStatus = cert.status === "issued" ? "frozen" : "rejected";
-  await db.prepare("UPDATE certificates SET status = ? WHERE id = ?").bind(newStatus, cert.id).run();
-  await voidCascade(db, cert.id, 0);
+  const disputeReason = typeof reason === "string" ? reason.slice(0, 300) : null;
+
+  if (cert.status === "issued") {
+    // Pre-delivery stop: immediate freeze, no AI judgment needed.
+    await db.prepare("UPDATE certificates SET status = 'frozen' WHERE id = ?").bind(cert.id).run();
+    await appendLog(db, {
+      agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
+      payload: { reason: disputeReason, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent", from_status: cert.status },
+    });
+    await alert(db, cert.agent_id, cert.parent_id, "dispute",
+      `証明書 ${cert.id} に異議申し立て：発行済みのため即時凍結しました`, c.env.ALERT_WEBHOOK_URL);
+    return c.json({ ok: true, certificate_id: cert.id, status: "frozen" });
+  }
+
+  // completed → isolate into pending_review, then AI judge (async) decides:
+  // BLACK = contractor fraud/non-delivery → reject + void + penalty
+  // WHITE = false dispute / valid delivery → restore completed + buyer -5
+  // GRAY  = undecidable → stay pending_review + human alert
+  await db.prepare("UPDATE certificates SET status = 'pending_review' WHERE id = ? AND status = 'completed'").bind(cert.id).run();
   await appendLog(db, {
     agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
-    payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent", from_status: cert.status },
+    payload: { reason: disputeReason, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent", from_status: cert.status, ai_review: "pending" },
   });
-  await alert(db, cert.agent_id, cert.parent_id, "dispute",
-    `証明書 ${cert.id} に異議申し立て：清算前に${newStatus === "frozen" ? "凍結" : "却下"}しました`, c.env.ALERT_WEBHOOK_URL);
-  return c.json({ ok: true, certificate_id: cert.id, status: newStatus });
+
+  const disputantId = parentOk ? (cert.parent_id ?? cert.agent_id) : agent!.id;
+  const aiJudge = async () => {
+    const db = c.env.DB;
+    const ai = c.env.AI;
+    try {
+      // gather masked evidence: order conditions, timestamps, delivery hashes
+      const completeLog = await db.prepare(
+        "SELECT payload FROM audit_logs WHERE kind = 'complete' AND ref_id = ? ORDER BY seq DESC LIMIT 1"
+      ).bind(cert.id).first<{ payload: string }>();
+      const workerAgent = await getAgent(db, cert.agent_id);
+      const evidence = {
+        certificate_id: cert.id,
+        amount_micro_usdc: cert.amount_micro_usdc,
+        job_type: cert.job_type,
+        payee_masked: cert.payee_norm ? maskPayee(cert.payee_norm) : null,
+        issued_at: cert.created_at,
+        completed_at: cert.completed_at,
+        settle_after: cert.settle_after ?? null,
+        order_hash: cert.parent_instruction_hash,
+        request_hash: cert.payload_hash,
+        delivery_hash: completeLog?.payload ? JSON.parse(completeLog.payload).execution_hash ?? null : null,
+        worker_tier: workerAgent ? tierOf(workerAgent.score) : null,
+        dispute_reason: disputeReason,
+      };
+      let verdict = "GRAY";
+      if (ai) {
+        const prompt = [
+          "You are a dispute judge for an AI-agent payment platform. Decide if the WORKER (payee agent) committed fraud/non-delivery, or if the BUYER's dispute is false.",
+          "Evidence is masked logs only — no personal data. Reply with exactly one word:",
+          "BLACK = worker clearly committed fraud or failed to deliver",
+          "WHITE = delivery appears valid and the dispute looks false/abusive",
+          "GRAY = cannot decide from the evidence",
+          "",
+          JSON.stringify(evidence),
+        ].join("\n");
+        const out = await ai.run("@cf/zai-org/glm-5.3", {
+          messages: [{ role: "user", content: prompt }],
+          max_tokens: 8,
+        });
+        const text = JSON.stringify(out);
+        if (/\bBLACK\b/i.test(text)) verdict = "BLACK";
+        else if (/\bWHITE\b/i.test(text)) verdict = "WHITE";
+      }
+
+      if (verdict === "BLACK") {
+        const r = await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'pending_review'").bind(cert.id).run();
+        if ((r.meta?.changes ?? 0) > 0) {
+          await voidCascade(db, cert.id, 0);
+          // worker-side penalty: agent -5, plus developer group -5 if linked
+          const w = await getAgent(db, cert.agent_id);
+          if (w) {
+            const ns = Math.max(1, w.score - 5);
+            await setScore(db, w.id, ns, "ai_judge_black", cert.id, { delta: ns - w.score, reason: "AI裁定：受注側の詐欺・未納（BLACK）" });
+            if (w.developer_id) await applyDeveloperPenalty(db, w.developer_id, cert.id, "AI裁定BLACK：開発者グループ減点");
+          }
+          await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "ai_judge", refId: cert.id,
+            payload: { verdict: "BLACK", dispute_reason: disputeReason } });
+          await alert(db, cert.agent_id, cert.parent_id, "ai_judge",
+            `証明書 ${cert.id} の異議をAI裁定：BLACK（受注側不正）→ 却下・連鎖void・減点しました`, c.env.ALERT_WEBHOOK_URL);
+        }
+      } else if (verdict === "WHITE") {
+        const r = await db.prepare("UPDATE certificates SET status = 'completed' WHERE id = ? AND status = 'pending_review'").bind(cert.id).run();
+        if ((r.meta?.changes ?? 0) > 0) {
+          // false dispute: restore settlement eligibility, penalize disputant -5
+          const d = await getAgent(db, disputantId);
+          if (d) {
+            const ns = Math.max(1, d.score - 5);
+            await setScore(db, d.id, ns, "ai_judge_white", cert.id, { delta: ns - d.score, reason: "AI裁定：嘘の異議申立て（WHITE）" });
+            if (d.developer_id) await applyDeveloperPenalty(db, d.developer_id, cert.id, "AI裁定WHITE：発注側グループ減点");
+          }
+          await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "ai_judge", refId: cert.id,
+            payload: { verdict: "WHITE", dispute_reason: disputeReason, restored: "completed" } });
+          await alert(db, cert.agent_id, cert.parent_id, "ai_judge",
+            `証明書 ${cert.id} の異議をAI裁定：WHITE（正当な納品・嘘の異議）→ 清算対象へ復帰・申立側を減点しました`, c.env.ALERT_WEBHOOK_URL);
+        }
+      } else {
+        await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "ai_judge", refId: cert.id,
+          payload: { verdict: "GRAY", dispute_reason: disputeReason } });
+        await alert(db, cert.agent_id, cert.parent_id, "ai_judge",
+          `証明書 ${cert.id} の異議をAI裁定：GRAY（判断不能）→ pending_review維持・要人間確認`, c.env.ALERT_WEBHOOK_URL);
+      }
+    } catch (e) {
+      console.log("ai dispute judge error:", e);
+      await alert(db, cert.agent_id, cert.parent_id, "ai_judge",
+        `証明書 ${cert.id} のAI裁定でエラー発生 → pending_review維持・要人間確認`, c.env.ALERT_WEBHOOK_URL).catch(() => {});
+    }
+  };
+  try {
+    c.executionCtx.waitUntil(aiJudge());
+  } catch {
+    aiJudge().catch(() => {});
+  }
+  return c.json({ ok: true, certificate_id: cert.id, status: "pending_review", ai_review: "pending" });
+});
+
+// ---------- operator review: manual release/reject for pending_review certs ----------
+app.post("/v1/certificates/:id/review", async (c) => {
+  const db = c.env.DB;
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(c.req.param("id")).first<CertRow>();
+  if (!cert) return c.json({ error: "certificate not found" }, 404);
+  if (cert.status !== "pending_review")
+    return c.json({ error: `cannot review from status ${cert.status}` }, 409);
+  const { action, reason } = await c.req.json().catch(() => ({}));
+  if (action !== "release" && action !== "reject")
+    return c.json({ error: "action must be release|reject" }, 400);
+  const t = nowSec();
+  if (action === "release") {
+    await db.prepare("UPDATE certificates SET status = 'completed' WHERE id = ? AND status = 'pending_review'").bind(cert.id).run();
+    await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "review_release", refId: cert.id,
+      payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, by: "operator" } });
+    return c.json({ ok: true, certificate_id: cert.id, status: "completed" });
+  }
+  // black-confirmed: reject + cascade void + penalties
+  await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'pending_review'").bind(cert.id).run();
+  await voidCascade(db, cert.id, 0);
+  const w = await getAgent(db, cert.agent_id);
+  if (w) {
+    const ns = Math.max(1, w.score - 5);
+    await setScore(db, w.id, ns, "review_reject", cert.id, { delta: ns - w.score, reason: "運営レビュー：黒確定" });
+    if (w.developer_id) await applyDeveloperPenalty(db, w.developer_id, cert.id, "運営レビュー黒確定：開発者グループ減点");
+  }
+  await appendLog(db, { agentId: cert.agent_id, parentId: cert.parent_id, kind: "review_reject", refId: cert.id,
+    payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, by: "operator" } });
+  await alert(db, cert.agent_id, cert.parent_id, "review",
+    `証明書 ${cert.id} を運営レビューで黒確定：却下・連鎖void・減点しました`, c.env.ALERT_WEBHOOK_URL);
+  return c.json({ ok: true, certificate_id: cert.id, status: "rejected" });
 });
 
 // ---- public third-party verification: anyone can verify a certificate ----
