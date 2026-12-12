@@ -68,11 +68,11 @@ export class VeritasClient {
   }
 
   // unsigned helpers
-  async register(name: string, parentAgentId?: string) {
+  async register(name: string, parentAgentId?: string, developerId?: string) {
     const res = await fetch(`${this.baseUrl}/v1/agents/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, parent_agent_id: parentAgentId }),
+      body: JSON.stringify({ name, parent_agent_id: parentAgentId, developer_id: developerId }),
     });
     return { status: res.status, data: await res.json() };
   }

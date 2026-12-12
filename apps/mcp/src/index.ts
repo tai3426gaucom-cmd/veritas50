@@ -20,8 +20,10 @@ server.tool(
   {
     name: z.string().describe("Agent display name"),
     parent_agent_id: z.string().optional().describe("Parent agent ID to link under"),
+    developer_id: z.string().optional().describe("Developer entity ID (ent_…) — links agent to a developer account with its own agent cap"),
   },
-  async ({ name, parent_agent_id }) => json(await client.register(name, parent_agent_id))
+  async ({ name, parent_agent_id, developer_id }) =>
+    json(await client.register(name, parent_agent_id, developer_id))
 );
 
 server.tool(
@@ -33,6 +35,7 @@ server.tool(
     payee: z.string().describe("Payee identifier"),
     memo: z.string().optional(),
     parent_instruction_hash: z.string().optional().describe("Hash of the parent instruction authorizing this payment"),
+    request_key: z.string().optional().describe("Idempotency key — retrying with the same key returns the original certificate, never duplicates"),
   },
   async (args) => json(await client.signed("POST", "/v1/payments/request", args))
 );
@@ -47,6 +50,17 @@ server.tool(
   },
   async ({ certificate_id, instruction_hash_echo, result }) =>
     json(await client.signed("POST", `/v1/payments/${certificate_id}/complete`, { instruction_hash_echo, result }))
+);
+
+server.tool(
+  "veritas_dispute_payment",
+  "Dispute a certificate during the 6h grace window: issued→frozen instantly; completed→pending_review with AI judging (BLACK rejects, WHITE restores + penalizes false disputes, GRAY waits for human review).",
+  {
+    certificate_id: z.string(),
+    reason: z.string().optional().describe("Why the delivery/payment is disputed"),
+  },
+  async ({ certificate_id, reason }) =>
+    json(await client.signed("POST", `/v1/payments/${certificate_id}/dispute`, { reason }))
 );
 
 server.tool(
