@@ -282,8 +282,28 @@ async function sweepExpired(db: D1Database, webhookUrl?: string) {
   return overdue.length;
 }
 
+// pending_review auto-void TTL: if neither the AI judge nor a human resolves
+// a disputed certificate within 24h, it is rejected and its allocations are
+// cascade-voided — funds can never be held hostage by an undecided review.
+const PENDING_REVIEW_TTL_SEC = 24 * 3600;
+
 async function runAudit(db: D1Database, webhookUrl?: string) {
   await sweepExpired(db, webhookUrl);
+  // Auto-void stale pending_review certificates (non-custody failsafe).
+  const staleCutoff = nowSec() - PENDING_REVIEW_TTL_SEC;
+  const { results: stale } = await db.prepare(
+    "SELECT id, agent_id, parent_id FROM certificates WHERE status = 'pending_review' AND COALESCE(completed_at, created_at) < ?"
+  ).bind(staleCutoff).all<{ id: string; agent_id: string; parent_id: string | null }>();
+  for (const s of stale ?? []) {
+    const r = await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'pending_review'").bind(s.id).run();
+    if ((r.meta?.changes ?? 0) > 0) {
+      await voidCascade(db, s.id, 0);
+      await appendLog(db, { agentId: s.agent_id, parentId: s.parent_id, kind: "auto_void", refId: s.id,
+        payload: { reason: "pending_review_ttl_24h", trace_id: null } });
+      await alert(db, s.agent_id, s.parent_id, "auto_void",
+        `証明書 ${s.id} は pending_review が24時間を超過 → 自動却下・連鎖voidしました`, webhookUrl);
+    }
+  }
   // Only certificates whose 6h grace period (settle_after) has elapsed are
   // eligible for settlement audit. Younger certs stay pending; frozen /
   // pending_review / rejected certs are excluded by the status filter.

@@ -1,81 +1,163 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
 import { VeritasEscrow } from "../typechain-types";
 import { MockUSDC } from "../typechain-types";
 
 const MICRO = 1_000_000n; // 1 USDC
+const ACT_SETTLE = 1, ACT_VOID = 2, ACT_SLASH = 3;
 
-describe("VeritasEscrow", () => {
+describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
   let usdc: MockUSDC;
   let escrow: VeritasEscrow;
-  let owner: any, payeeA: any, payeeB: any, stranger: any;
+  let owner: any, oracleWallet: any, payeeA: any, payeeB: any, payer: any, stranger: any, feeRecipient: any;
+
+  const digestFor = (certId: string, action: number) =>
+    ethers.keccak256(ethers.solidityPacked(["bytes32", "uint8"], [certId, action]));
+  const oracleSig = (certId: string, action: number) => {
+    const sig = oracleWallet.signingKey.sign(digestFor(certId, action));
+    return { v: sig.v, r: sig.r, s: sig.s };
+  };
 
   beforeEach(async () => {
-    [owner, payeeA, payeeB, stranger] = await ethers.getSigners();
+    [owner, payeeA, payeeB, payer, stranger, feeRecipient] = await ethers.getSigners();
+    oracleWallet = ethers.Wallet.createRandom(); // oracle only signs — never sends txs
     const Usdc = await ethers.getContractFactory("MockUSDC");
     usdc = await Usdc.deploy();
     const Escrow = await ethers.getContractFactory("VeritasEscrow");
-    escrow = await Escrow.deploy(await usdc.getAddress(), owner.address);
+    escrow = await Escrow.deploy(
+      await usdc.getAddress(), owner.address, oracleWallet.address, feeRecipient.address
+    );
     await usdc.mint(owner.address, 1_000n * MICRO);
     await usdc.connect(owner).approve(await escrow.getAddress(), ethers.MaxUint256);
   });
 
   const certId = (n: number) => ethers.keccak256(ethers.toUtf8Bytes(`cert-${n}`));
+  const deadline = () => BigInt(Math.floor(Date.now() / 1000) + 7 * 86400);
+  const register = (n: number, amount = 100n * MICRO, feeBps = 0, who: any = owner) =>
+    escrow.connect(who).registerCertificate(certId(n), payer.address, payeeA.address, amount, feeBps, deadline());
 
-  it("registers audit-cleared certificates (owner only)", async () => {
-    await expect(escrow.connect(stranger).registerCertificate(certId(1), payeeA.address, 100n * MICRO))
+  it("registers certificates owner-only with immutable params", async () => {
+    await expect(escrow.connect(stranger).registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, deadline()))
       .to.be.revertedWithCustomError(escrow, "NotOwner");
-    await escrow.registerCertificate(certId(1), payeeA.address, 100n * MICRO);
+    await register(1);
     const c = await escrow.certificates(certId(1));
+    expect(c.payer).to.equal(payer.address);
     expect(c.payee).to.equal(payeeA.address);
     expect(c.amountMicroUsdc).to.equal(100n * MICRO);
+    expect(c.feeBps).to.equal(0);
     expect(c.settled).to.equal(false);
-    await expect(escrow.registerCertificate(certId(1), payeeA.address, 1n)).to.be.revertedWithCustomError(escrow, "AlreadyRegistered");
+    expect(c.voided).to.equal(false);
+    await expect(register(1)).to.be.revertedWithCustomError(escrow, "AlreadyRegistered");
   });
 
-  it("batch settles certificates, splitting audit fee into guarantee pool", async () => {
-    await escrow.fund(200n * MICRO);
-    await escrow.registerCertificate(certId(1), payeeA.address, 100n * MICRO);
-    await escrow.registerCertificate(certId(2), payeeB.address, 50n * MICRO);
+  it("rejects feeBps other than 0 or 1500 (15%)", async () => {
+    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 800, deadline()))
+      .to.be.revertedWithCustomError(escrow, "BadFeeBps");
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    expect((await escrow.certificates(certId(1))).feeBps).to.equal(1500);
+  });
 
-    const ids = [certId(1), certId(2)];
-    const fees = [3000, 0]; // cert1 anomalous → 30% fee; cert2 clean → 0%
-    await escrow.batchSettle(ids, fees);
+  it("owner CANNOT settle without an oracle signature", async () => {
+    await escrow.fund(100n * MICRO);
+    await register(1);
+    await expect(escrow.batchSettle([certId(1)])).to.be.revertedWithCustomError(escrow, "NotApproved");
+  });
 
-    // cert1: 100 USDC, 30% fee → payee 70, pool 30
-    expect(await usdc.balanceOf(payeeA.address)).to.equal(70n * MICRO);
-    // cert2: 50 USDC, 0% fee → payee 50
-    expect(await usdc.balanceOf(payeeB.address)).to.equal(50n * MICRO);
-    expect(await escrow.guaranteePool()).to.equal(30n * MICRO);
+  it("rejects forged oracle signatures", async () => {
+    await escrow.fund(100n * MICRO);
+    await register(1);
+    const bad = oracleSig(certId(1), ACT_SETTLE);
+    // sign for a different cert → wrong digest
+    const wrong = oracleWallet.signingKey.sign(digestFor(certId(99), ACT_SETTLE));
+    await expect(escrow.approveCertificate(certId(1), ACT_SETTLE, wrong.v, wrong.r, wrong.s))
+      .to.be.revertedWithCustomError(escrow, "NotOracleSigner");
+    expect(bad.r).to.not.equal(wrong.r);
+  });
+
+  it("settles oracle-approved certs: fee→feeRecipient, net→payee", async () => {
+    await escrow.fund(115n * MICRO);
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    await escrow.registerCertificate(certId(2), payer.address, payeeB.address, 15n * MICRO, 0, deadline());
+
+    for (const id of [certId(1), certId(2)]) {
+      const { v, r, s } = oracleSig(id, ACT_SETTLE);
+      await escrow.approveCertificate(id, ACT_SETTLE, v, r, s);
+    }
+    await escrow.batchSettle([certId(1), certId(2)]);
+
+    // cert1: 100 USDC − 15% fee → payee 85, feeRecipient 15
+    expect(await usdc.balanceOf(payeeA.address)).to.equal(85n * MICRO);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(15n * MICRO);
+    // cert2: 15 USDC, 0% fee → payee 15
+    expect(await usdc.balanceOf(payeeB.address)).to.equal(15n * MICRO);
     expect((await escrow.certificates(certId(1))).settled).to.equal(true);
 
-    // double settle reverts
-    await expect(escrow.batchSettle(ids, fees)).to.be.revertedWithCustomError(escrow, "AlreadySettled");
+    await expect(escrow.batchSettle([certId(1)])).to.be.revertedWithCustomError(escrow, "AlreadySettled");
   });
 
-  it("enforces fee bounds 30–50% and length match", async () => {
+  it("slash: confirmed fraud refunds payer minus 15% audit fee", async () => {
     await escrow.fund(100n * MICRO);
-    await escrow.registerCertificate(certId(1), payeeA.address, 100n * MICRO);
-    await expect(escrow.batchSettle([certId(1)], [2999])).to.be.revertedWithCustomError(escrow, "FeeOutOfRange");
-    await expect(escrow.batchSettle([certId(1)], [5001])).to.be.revertedWithCustomError(escrow, "FeeOutOfRange");
-    await expect(escrow.batchSettle([certId(1), certId(2)], [0])).to.be.revertedWithCustomError(escrow, "LengthMismatch");
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    const { v, r, s } = oracleSig(certId(1), ACT_SLASH);
+    await escrow.approveCertificate(certId(1), ACT_SLASH, v, r, s);
+    await escrow.slashCertificate(certId(1));
+
+    expect(await usdc.balanceOf(payer.address)).to.equal(85n * MICRO);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(15n * MICRO);
+    expect(await usdc.balanceOf(payeeA.address)).to.equal(0);
+    expect((await escrow.certificates(certId(1))).voided).to.equal(true);
   });
 
-  it("reverts on insufficient escrow balance and unknown certs", async () => {
-    await escrow.registerCertificate(certId(1), payeeA.address, 100n * MICRO);
-    await expect(escrow.batchSettle([certId(1)], [0])).to.be.revertedWithCustomError(escrow, "InsufficientBalance");
+  it("void: permissionless auto-refund to payer after deadline", async () => {
     await escrow.fund(100n * MICRO);
-    await expect(escrow.batchSettle([certId(9)], [0])).to.be.revertedWithCustomError(escrow, "UnknownCertificate");
+    // deadline = now + 5s (hardhat mines +1s blocks; keep margin)
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5));
+    await time.increase(10);
+    // anyone (stranger) can trigger the automatic refund — no admin needed
+    await escrow.connect(stranger).voidCertificate(certId(1), 27, ethers.ZeroHash, ethers.ZeroHash);
+    expect(await usdc.balanceOf(payer.address)).to.equal(100n * MICRO);
+    expect((await escrow.certificates(certId(1))).voided).to.equal(true);
   });
 
-  it("guarantee pool pays out for certified losses", async () => {
+  it("void before deadline requires oracle VOID signature", async () => {
     await escrow.fund(100n * MICRO);
-    await escrow.registerCertificate(certId(1), payeeA.address, 100n * MICRO);
-    await escrow.batchSettle([certId(1)], [5000]); // 50% fee → pool 50
-    expect(await escrow.guaranteePool()).to.equal(50n * MICRO);
-    await escrow.payoutFromPool(payeeB.address, 20n * MICRO, "certified loss");
-    expect(await escrow.guaranteePool()).to.equal(30n * MICRO);
-    expect(await usdc.balanceOf(payeeB.address)).to.equal(20n * MICRO);
-    await expect(escrow.payoutFromPool(payeeB.address, 31n * MICRO, "x")).to.be.revertedWithCustomError(escrow, "InsufficientPool");
+    await register(1);
+    // no signature → reverts (deadline not reached, sig invalid)
+    await expect(escrow.voidCertificate(certId(1), 27, ethers.ZeroHash, ethers.ZeroHash))
+      .to.be.revertedWithCustomError(escrow, "NotOracleSigner");
+    const { v, r, s } = oracleSig(certId(1), ACT_VOID);
+    await escrow.voidCertificate(certId(1), v, r, s);
+    expect(await usdc.balanceOf(payer.address)).to.equal(100n * MICRO);
+  });
+
+  it("settled certs cannot be voided or slashed", async () => {
+    await escrow.fund(100n * MICRO);
+    await register(1);
+    const { v, r, s } = oracleSig(certId(1), ACT_SETTLE);
+    await escrow.approveCertificate(certId(1), ACT_SETTLE, v, r, s);
+    await escrow.batchSettle([certId(1)]);
+    const sv = oracleSig(certId(1), ACT_VOID);
+    await expect(escrow.voidCertificate(certId(1), sv.v, sv.r, sv.s))
+      .to.be.revertedWithCustomError(escrow, "AlreadySettled");
+  });
+
+  it("reverts on insufficient balance, unknown certs, length issues", async () => {
+    await register(1);
+    const { v, r, s } = oracleSig(certId(1), ACT_SETTLE);
+    await escrow.approveCertificate(certId(1), ACT_SETTLE, v, r, s);
+    await expect(escrow.batchSettle([certId(1)])).to.be.revertedWithCustomError(escrow, "InsufficientBalance");
+    await escrow.fund(100n * MICRO);
+    const u = oracleSig(certId(9), ACT_SETTLE);
+    await expect(escrow.approveCertificate(certId(9), ACT_SETTLE, u.v, u.r, u.s))
+      .to.be.revertedWithCustomError(escrow, "UnknownCertificate");
+  });
+
+  it("owner has NO usdc withdrawal path; recoverToken excludes USDC", async () => {
+    await escrow.fund(50n * MICRO);
+    // no emergencyWithdraw / withdraw exists — USDC only moves via verdicts
+    await expect(escrow.recoverToken(await usdc.getAddress(), owner.address, 1n))
+      .to.be.revertedWithCustomError(escrow, "ZeroAddress");
+    expect(await usdc.balanceOf(await escrow.getAddress())).to.equal(50n * MICRO);
   });
 });

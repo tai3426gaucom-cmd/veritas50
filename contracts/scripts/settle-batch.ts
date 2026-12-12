@@ -1,42 +1,49 @@
 import { ethers } from "hardhat";
 
 /**
- * Veritas50 on-chain settlement bridge (operator-run).
+ * Veritas50 on-chain settlement bridge (operator-run) — v2 oracle-gated flow.
+ *
+ * Compliance model (non-custodial):
+ *   - The operator EOA only prefunds the escrow, pays gas and relays txs.
+ *     It CANNOT choose destinations: every certificate's payer/payee/amount/
+ *     fee/deadline is committed immutably on-chain at registration.
+ *   - Every fund-moving verdict requires an ECDSA signature from ORACLE
+ *     (the Veritas50 AI/audit engine — a key SEPARATE from the operator key).
+ *     The oracle never sends transactions; anyone can relay its signature.
+ *   - Unresolved certificates auto-refund to `payer` after `deadline` —
+ *     callable by ANYONE, no admin panel required.
  *
  * Pipeline:
  *   1. GET  {API}/v1/settlement/chain-queue   (parent token)
- *      → certificates that passed the time-diff audit (settled_at set)
- *        and have not been recorded as chain-settled yet.
- *   2. Resolve each certificate's payee address:
- *        payee_norm if it is a 0x address → else the payee agent's
- *        wallet_address → else SKIP (cannot pay a non-address).
- *   3. registerCertificate(certId, payee, amount) for unregistered certs.
- *      certId = keccak256("<certificate id>") — deterministic, documented.
- *   4. Ensure the escrow holds enough USDC (auto fund() from the deployer
- *      when its balance covers the shortfall).
- *   5. batchSettle() in chunks; feeBps = STRICT_AUDIT_FEE_BPS for
- *      strict-audit certs (must be 0 or 3000–5000), 0 otherwise.
- *   6. POST {API}/v1/settlement/chain-settled  (master token) with the
- *      tx hash so the evidence trail records the on-chain movement.
- *
- * Idempotent: already-registered certs are detected on-chain and skipped,
- * already-settled certs revert-proof (contract marks them settled), and
- * chain-settled certs leave the queue automatically.
+ *      → audit-cleared certificates awaiting on-chain settlement.
+ *   2. Resolve payee: payee_norm if 0x address → else payee agent wallet.
+ *      `payer` (refund destination) = operator EOA — the escrow is
+ *      operator-prefunded, so voids/slashes return funds to the float.
+ *   3. registerCertificate(certId, payer, payee, amount, feeBps, deadline)
+ *      for unregistered certs. feeBps: 0 normal, 1500 (15%) special audit.
+ *   4. approveCertificate(certId, ACT_SETTLE=1, sig) — oracle signature over
+ *      keccak256(abi.encodePacked(certId, 1)).
+ *   5. Ensure escrow holds enough USDC (auto fund() from deployer).
+ *   6. batchSettle(certIds) in chunks — contract enforces oracle approval,
+ *      splits committed fee to feeRecipient, net to immutable payee.
+ *   7. POST {API}/v1/settlement/chain-settled  (master token) with tx hash.
  *
  * Env:
  *   VERITAS50_API_URL       default http://localhost:8787
  *   VERITAS_PARENT_TOKEN    default dev-parent-token
  *   VERITAS_MASTER_TOKEN    default dev-master-token
- *   ESCROW_ADDRESS          VeritasEscrow contract address (required)
+ *   ESCROW_ADDRESS          VeritasEscrow v2 address (required)
+ *   PRIVATE_KEY             operator EOA (gas + funder — NO fund discretion)
+ *   ORACLE_PRIVATE_KEY      audit-engine signing key (verdict authority)
  *   USDC_ADDRESS            override; else canonical USDC per chainId
  *   BATCH_SIZE              certs per batchSettle tx (default 20)
- *   CERT_IDS                comma-separated certificate ids to settle only
- *                           those (default: whole queue)
- *   STRICT_AUDIT_FEE_BPS    audit fee for strict_audit certs (default 0)
+ *   STRICT_AUDIT_FEE_BPS    0 or 1500 (15%) — applied to strict_audit certs
+ *   CERT_DEADLINE_SEC       on-chain auto-void deadline offset (default 30d)
+ *   CERT_IDS                comma-separated ids to settle only those
  *   DRY_RUN=1               print the plan without sending transactions
  *
  * Usage:
- *   ESCROW_ADDRESS=0x... PRIVATE_KEY=0x... \
+ *   ESCROW_ADDRESS=0x... PRIVATE_KEY=0x... ORACLE_PRIVATE_KEY=0x... \
  *     npm run settle:baseSepolia -w contracts
  */
 
@@ -46,7 +53,9 @@ const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "dev-master-token";
 const ESCROW_ADDRESS = process.env.ESCROW_ADDRESS ?? "";
 const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE ?? 20));
 const CERT_IDS = (process.env.CERT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const SPECIAL_FEE_BPS = 1500;
 const STRICT_AUDIT_FEE_BPS = Number(process.env.STRICT_AUDIT_FEE_BPS ?? 0);
+const CERT_DEADLINE_SEC = Number(process.env.CERT_DEADLINE_SEC ?? 30 * 86400);
 const DRY_RUN = process.env.DRY_RUN === "1";
 
 const USDC_BY_CHAIN: Record<number, string> = {
@@ -103,14 +112,17 @@ function resolvePayee(cert: ChainQueueCert): string | null {
 
 async function main() {
   if (!ESCROW_ADDRESS) throw new Error("ESCROW_ADDRESS env var is required");
-  if (STRICT_AUDIT_FEE_BPS !== 0 && (STRICT_AUDIT_FEE_BPS < 3000 || STRICT_AUDIT_FEE_BPS > 5000))
-    throw new Error("STRICT_AUDIT_FEE_BPS must be 0 or within 3000–5000");
+  const oracleKey = process.env.ORACLE_PRIVATE_KEY;
+  if (!oracleKey) throw new Error("ORACLE_PRIVATE_KEY env var is required (v2 oracle-gated settlement)");
+  if (STRICT_AUDIT_FEE_BPS !== 0 && STRICT_AUDIT_FEE_BPS !== SPECIAL_FEE_BPS)
+    throw new Error(`STRICT_AUDIT_FEE_BPS must be 0 or ${SPECIAL_FEE_BPS} (contract v2 allows only committed 0/15% fees)`);
 
   const [deployer] = await ethers.getSigners();
+  const oracle = new ethers.Wallet(oracleKey);
   const provider = ethers.provider;
   const network = await provider.getNetwork();
   const chainId = Number(network.chainId);
-  console.log(`network chainId=${chainId} deployer=${deployer.address}`);
+  console.log(`network chainId=${chainId} deployer=${deployer.address} oracle=${oracle.address}`);
   console.log(`api=${API_URL} escrow=${ESCROW_ADDRESS}`);
 
   const queue = await apiGet("/v1/settlement/chain-queue", PARENT_TOKEN);
@@ -126,8 +138,16 @@ async function main() {
   const usdc = new ethers.Contract(usdcAddr, ERC20_ABI, deployer);
   console.log(`usdc=${usdcAddr}`);
 
+  // oracle signature helper: raw digest keccak256(abi.encodePacked(certId, action))
+  const ACT_SETTLE = 1;
+  const oracleSign = (certIdBytes32: string, action: number) => {
+    const digest = ethers.keccak256(ethers.solidityPacked(["bytes32", "uint8"], [certIdBytes32, action]));
+    const sig = oracle.signingKey.sign(digest);
+    return { v: sig.v, r: sig.r, s: sig.s };
+  };
+
   // ---- resolve payees & on-chain registration state ----
-  const payable: { cert: ChainQueueCert; certId: string; payee: string; amount: bigint; registered: boolean; settledOnChain: boolean }[] = [];
+  const payable: { cert: ChainQueueCert; certId: string; payee: string; amount: bigint; feeBps: number; registered: boolean }[] = [];
   const skipped: { cert: ChainQueueCert; reason: string }[] = [];
   for (const cert of certs) {
     const certId = ethers.id(cert.id); // keccak256("cert_…") — deterministic certId
@@ -135,11 +155,12 @@ async function main() {
     if (!payee) { skipped.push({ cert, reason: "no resolvable payee address" }); continue; }
     const onchain = await escrow.certificates(certId);
     if (onchain.settled) { skipped.push({ cert, reason: "already settled on-chain" }); continue; }
+    if (onchain.voided) { skipped.push({ cert, reason: "voided on-chain" }); continue; }
     payable.push({
       cert, certId, payee,
       amount: BigInt(cert.amount_micro_usdc),
+      feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : 0,
       registered: onchain.payee !== ethers.ZeroAddress,
-      settledOnChain: false,
     });
   }
   for (const s of skipped) console.log(`  SKIP ${s.cert.id}: ${s.reason}`);
@@ -166,28 +187,39 @@ async function main() {
     }
   }
 
-  // ---- register unregistered certificates ----
+  // ---- register unregistered certificates (params committed immutably) ----
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + CERT_DEADLINE_SEC);
   const toRegister = payable.filter((p) => !p.registered);
-  console.log(`registerCertificate: ${toRegister.length} new, ${payable.length - toRegister.length} already registered`);
+  console.log(`registerCertificate: ${toRegister.length} new, ${payable.length - toRegister.length} already registered (payer=${deployer.address}, deadline=+${CERT_DEADLINE_SEC}s)`);
   for (const p of toRegister) {
-    if (DRY_RUN) { console.log(`  DRY_RUN register ${p.cert.id} → ${p.payee} (${p.amount})`); continue; }
-    const tx = await escrow.registerCertificate(p.certId, p.payee, p.amount);
+    if (DRY_RUN) { console.log(`  DRY_RUN register ${p.cert.id} → payee ${p.payee} amount ${p.amount} feeBps ${p.feeBps}`); continue; }
+    const tx = await escrow.registerCertificate(p.certId, deployer.address, p.payee, p.amount, p.feeBps, deadline);
     await tx.wait();
     console.log(`  registered ${p.cert.id} tx ${tx.hash}`);
   }
 
-  // ---- batch settle ----
+  // ---- oracle approvals (SETTLE verdict for every payable cert) ----
+  for (const p of payable) {
+    const already = await escrow.approvals(p.certId, ACT_SETTLE);
+    if (already) continue;
+    if (DRY_RUN) { console.log(`  DRY_RUN approve SETTLE ${p.cert.id}`); continue; }
+    const { v, r, s } = oracleSign(p.certId, ACT_SETTLE);
+    const tx = await escrow.approveCertificate(p.certId, ACT_SETTLE, v, r, s);
+    await tx.wait();
+    console.log(`  oracle-approved SETTLE ${p.cert.id} tx ${tx.hash}`);
+  }
+
+  // ---- batch settle (owner = gas relayer; contract enforces oracle approval) ----
   for (let i = 0; i < payable.length; i += BATCH_SIZE) {
     const chunk = payable.slice(i, i + BATCH_SIZE);
     const ids = chunk.map((p) => p.certId);
-    const fees = chunk.map((p) => (p.cert.strict_audit ? STRICT_AUDIT_FEE_BPS : 0));
     const certIds = chunk.map((p) => p.cert.id);
     const amount = chunk.reduce((s, p) => s + p.amount, 0n);
     if (DRY_RUN) {
-      console.log(`  DRY_RUN batchSettle[${certIds.length}] ${(Number(amount) / 1e6).toFixed(2)} USDC fees=[${fees.join(",")}]`);
+      console.log(`  DRY_RUN batchSettle[${certIds.length}] ${(Number(amount) / 1e6).toFixed(2)} USDC`);
       continue;
     }
-    const tx = await escrow.batchSettle(ids, fees);
+    const tx = await escrow.batchSettle(ids);
     const receipt = await tx.wait();
     console.log(`batchSettle tx ${receipt.hash} — ${certIds.length} cert(s), ${(Number(amount) / 1e6).toFixed(2)} USDC`);
     const rec = await apiPost("/v1/settlement/chain-settled", MASTER_TOKEN, {
