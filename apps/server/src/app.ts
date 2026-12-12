@@ -714,7 +714,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(req.params.id) as CertRow | undefined;
     if (!cert) return res.status(404).json({ error: "certificate not found" });
     const lastLog = db.prepare(
-      "SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY id DESC LIMIT 1"
+      "SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY seq DESC LIMIT 1"
     ).get(cert.id) as { hash: string } | undefined;
     res.json({
       certificate_id: cert.id, status: cert.status,

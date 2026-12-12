@@ -16,13 +16,13 @@ export function slaDeadline(jobType: string, nowSec: number): number | null {
 
 // 4-tier public rank system: exact internal score (1-100) is never exposed
 // externally — only these rank labels are returned to public APIs/counterparties.
-export type Tier = "verified" | "standard" | "starter" | "high_risk";
+export type Tier = "verified" | "preferred" | "standard" | "restricted";
 
 export function tierOf(score: number): Tier {
   if (score >= 85) return "verified";
-  if (score >= 60) return "standard";
-  if (score >= 45) return "starter";
-  return "high_risk";
+  if (score >= 61) return "preferred";
+  if (score >= 45) return "standard";
+  return "restricted";
 }
 
 /** Public view: rank label + Verified badge only — never the numeric score. */

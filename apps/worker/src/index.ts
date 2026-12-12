@@ -32,6 +32,8 @@ interface AgentRow {
   id: string; parent_id: string | null; name: string; hmac_secret: string;
   score: number; violations: number; status: string; created_at: number;
   wallet_address?: string | null;
+  developer_id?: string | null; agent_version?: string | null;
+  model_hash?: string | null; pubkey?: string | null;
 }
 interface CertRow {
   id: string; agent_id: string; parent_id: string | null;
@@ -42,6 +44,8 @@ interface CertRow {
   strict_audit: number; trace_id: string | null;
   payee_norm?: string | null;
   chain_tx_hash?: string | null;
+  settle_after?: number | null;
+  request_key?: string | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -232,6 +236,27 @@ async function recordViolation(db: D1Database, agent: AgentRow, refId: string, r
   }
 }
 
+// Void all active allocations on a cert AND cascade: any child certificate
+// funded via those allocations (to_ref = child cert id) is frozen and its own
+// allocations voided recursively. History is preserved (voided_at only).
+async function voidCascade(db: D1Database, certId: string, depth: number) {
+  await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL")
+    .bind(nowSec(), certId).run();
+  if (depth >= 5) return; // recursion guard
+  const { results } = await db.prepare(
+    "SELECT DISTINCT to_ref FROM cert_allocations WHERE cert_id = ? AND voided_at IS NOT NULL"
+  ).bind(certId).all<{ to_ref: string }>();
+  for (const r of results ?? []) {
+    const child = await db.prepare("SELECT id, status, settled_at FROM certificates WHERE id = ?")
+      .bind(r.to_ref).first<{ id: string; status: string; settled_at: number | null }>();
+    if (child && child.settled_at === null &&
+        (child.status === "issued" || child.status === "completed" || child.status === "pending_review")) {
+      await db.prepare("UPDATE certificates SET status = 'frozen' WHERE id = ?").bind(child.id).run();
+      await voidCascade(db, child.id, depth + 1);
+    }
+  }
+}
+
 async function sweepExpired(db: D1Database, webhookUrl?: string) {
   const t = nowSec();
   const { results: overdue } = await db.prepare(
@@ -248,9 +273,12 @@ async function sweepExpired(db: D1Database, webhookUrl?: string) {
 
 async function runAudit(db: D1Database, webhookUrl?: string) {
   await sweepExpired(db, webhookUrl);
+  // Only certificates whose 6h grace period (settle_after) has elapsed are
+  // eligible for settlement audit. Younger certs stay pending; frozen /
+  // pending_review / rejected certs are excluded by the status filter.
   const { results: pending } = await db.prepare(
-    "SELECT * FROM certificates WHERE status = 'completed' AND settled_at IS NULL"
-  ).all<CertRow>();
+    "SELECT * FROM certificates WHERE status = 'completed' AND settled_at IS NULL AND (settle_after IS NULL OR settle_after <= ?)"
+  ).bind(nowSec()).all<CertRow>();
   const chain = await verifyChain(db);
   let violations = 0;
   for (const c of pending) {
@@ -265,7 +293,7 @@ async function runAudit(db: D1Database, webhookUrl?: string) {
     if ((fam?.c ?? 0) > 0) {
       violations++;
       await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(c.id).run();
-      await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), c.id).run();
+      await voidCascade(db, c.id, 0);
       await appendLog(db, { agentId: c.agent_id, parentId: c.parent_id, kind: "settlement_reject", refId: c.id,
         payload: { reason: "family_blacklist", trace_id: c.trace_id ?? null } });
       continue;
@@ -521,6 +549,10 @@ app.post("/v1/agents/register", async (c) => {
   if (developer_id) {
     const dev = await db.prepare("SELECT id FROM entities WHERE id = ? AND kind = 'developer'").bind(developer_id).first();
     if (!dev) return c.json({ error: "developer_id not found (register via /v1/entities first)" }, 400);
+    // cap: max 10 agents per developer entity
+    const devCount = await db.prepare("SELECT COUNT(*) c FROM agents WHERE developer_id = ?").bind(developer_id).first<{ c: number }>();
+    if ((devCount?.c ?? 0) >= 10)
+      return c.json({ error: "developer agent limit reached (max 10)" }, 403);
   }
   const id = newId("agt");
   const secret = randomSecret();
@@ -590,8 +622,10 @@ app.post("/v1/payments/request", async (c) => {
     return c.json({ error: "job_type must be light|medium|heavy" }, 400);
   if (!payee || typeof payee !== "string")
     return c.json({ error: "payee required" }, 400);
-  if (agent.score <= 44)
-    return c.json({ error: "restricted tier: transactions silently blocked" }, 403);
+  // Restricted rank (score < 45): no credit line, dust-limit requests only
+  // (<= 1 USDC) — never a full BAN, just tightly bounded usage.
+  if (tierOf(agent.score) === "restricted" && amount_micro_usdc > 1_000_000)
+    return c.json({ error: "restricted tier: max 1 USDC per request, no credit line" }, 403);
 
   const policy = await db.prepare("SELECT * FROM agent_policies WHERE agent_id = ?").bind(agent.id)
     .first<{ spending_limit_micro: number | null; whitelist_only: number }>();
@@ -667,11 +701,43 @@ app.post("/v1/payments/request", async (c) => {
     `INSERT INTO certificates
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, created_at)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, settle_after, created_at)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-    feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, request_key ?? null, t).run();
+    feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, request_key ?? null,
+    rateHit ? null : t + 6 * 3600, t).run();
+
+  // ---- grace-period credit: unsettled completed certs' available value can
+  // back new payment requests without waiting 6h. Allocations record the draw
+  // (to_ref = this child cert); a parent void cascades to freeze this cert.
+  // Restricted rank gets NO credit line (enforced above).
+  let creditUsed = 0;
+  if (!rateHit && tierOf(agent.score) !== "restricted") {
+    const { results: creditCerts } = await db.prepare(
+      "SELECT id, amount_micro_usdc FROM certificates WHERE agent_id = ? AND status = 'completed' AND settled_at IS NULL ORDER BY created_at"
+    ).bind(agent.id).all<{ id: string; amount_micro_usdc: number }>();
+    let remaining = amount_micro_usdc;
+    for (const pc of creditCerts ?? []) {
+      if (remaining <= 0) break;
+      const cap = Math.floor(pc.amount_micro_usdc * 0.9);
+      const used = await db.prepare(
+        "SELECT COALESCE(SUM(amount_micro_usdc),0) s FROM cert_allocations WHERE cert_id = ? AND voided_at IS NULL AND settled_at IS NULL"
+      ).bind(pc.id).first<{ s: number }>();
+      const avail = Math.max(0, cap - (used?.s ?? 0));
+      const take = Math.min(avail, remaining);
+      if (take <= 0) continue;
+      await db.prepare(
+        "INSERT INTO cert_allocations (id, cert_id, alloc_key, from_agent, to_ref, amount_micro_usdc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(newId("alc"), pc.id, `credit:${certId}:${pc.id}`, agent.id, certId, take, t).run();
+      creditUsed += take;
+      remaining -= take;
+    }
+    if (creditUsed > 0) {
+      await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "credit_draw", refId: certId,
+        payload: { credit_used_micro_usdc: creditUsed, backed_by: creditCerts?.length ?? 0 } });
+    }
+  }
 
   await appendLog(db, {
     agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
@@ -737,11 +803,24 @@ app.post("/v1/payments/request", async (c) => {
       const needsStage2 = first === "GRAY" || first === "" ||
         amount_micro_usdc >= 10_000_000 || agent.score < 60;
       let suspicious = first === "YES";
+      let gray = first === "GRAY" || first === "";
       if (needsStage2 && !suspicious) {
         try {
           const v2 = await callModel(M2, prompt2);
           suspicious = /^\s*yes\b/i.test(v2);
+          if (!suspicious && /^\s*gray\b/i.test(v2)) gray = true;
         } catch (e2) { console.log("ai stage2 error:", e2); }
+      }
+
+      // Gray-zone verdicts are isolated from settlement — never auto-rejected,
+      // never auto-cleared. They wait in pending_review for investigation.
+      if (!suspicious && gray) {
+        await db.prepare("UPDATE certificates SET status = 'pending_review' WHERE id = ? AND status = 'issued'")
+          .bind(certId).run();
+        await appendLog(db, {
+          agentId: agent.id, parentId: agent.parent_id, kind: "ai_review_hold", refId: certId,
+          payload: { trace_id: traceId, stage1: first || "error", escalated: needsStage2 },
+        });
       }
 
       if (suspicious) {
@@ -751,7 +830,7 @@ app.post("/v1/payments/request", async (c) => {
         const rejected = await db.prepare(
           "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'issued'"
         ).bind(certId).run();
-        await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), certId).run();
+        await voidCascade(db, certId, 0);
         if ((rejected.meta?.changes ?? 0) > 0) {
           await db.prepare("UPDATE agents SET violations = violations + 1 WHERE id = ?").bind(agent.id).run();
           await appendLog(db, {
@@ -787,7 +866,8 @@ app.post("/v1/payments/request", async (c) => {
   }
   return c.json({
     certificate_id: certId, status: "issued",
-    sla_deadline: deadline, expires_at: deadline,
+    sla_deadline: deadline, expires_at: deadline, settle_after: rateHit ? null : t + 6 * 3600,
+    credit_used_micro_usdc: creditUsed,
     amount_micro_usdc, job_type, score_at_issue: agent.score,
     payment_fee_micro_usdc: feeMicro,
     platform_fee_bps: feeBps,
@@ -822,7 +902,7 @@ app.post("/v1/payments/:id/complete", async (c) => {
   // handled later via the dispute window before batch settlement.
   if (isEmptyOrErrorResult(result)) {
     await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(cert.id).run();
-    await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), cert.id).run();
+    await voidCascade(db, cert.id, 0);
     await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "reject", refId: cert.id,
       payload: { stage: "completion", reason: "empty_or_error_result", trace_id: cert.trace_id ?? null } });
     return c.json({ ok: true, certificate_id: cert.id, status: "rejected", reason: "empty_or_error_result" });
@@ -882,26 +962,29 @@ app.post("/v1/payments/:id/dispute", async (c) => {
       return c.json({ error: "certificate not found" }, 404);
   }
 
-  if (cert.status !== "completed" || cert.settled_at !== null)
+  // Grace-window stop: issued certs freeze, completed certs reject — both are
+  // excluded from settlement. Child certs funded by this cert's value cascade.
+  if (cert.settled_at !== null || (cert.status !== "issued" && cert.status !== "completed"))
     return c.json({ error: `cannot dispute from status ${cert.status}` }, 409);
 
   const { reason } = await c.req.json().catch(() => ({}));
-  await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ?").bind(cert.id).run();
-  await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(nowSec(), cert.id).run();
+  const newStatus = cert.status === "issued" ? "frozen" : "rejected";
+  await db.prepare("UPDATE certificates SET status = ? WHERE id = ?").bind(newStatus, cert.id).run();
+  await voidCascade(db, cert.id, 0);
   await appendLog(db, {
     agentId: cert.agent_id, parentId: cert.parent_id, kind: "dispute", refId: cert.id,
-    payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent" },
+    payload: { reason: typeof reason === "string" ? reason.slice(0, 300) : null, trace_id: cert.trace_id ?? null, by: parentOk ? "parent" : "agent", from_status: cert.status },
   });
   await alert(db, cert.agent_id, cert.parent_id, "dispute",
-    `証明書 ${cert.id} に異議申し立て：清算前に却下しました`, c.env.ALERT_WEBHOOK_URL);
-  return c.json({ ok: true, certificate_id: cert.id, status: "rejected" });
+    `証明書 ${cert.id} に異議申し立て：清算前に${newStatus === "frozen" ? "凍結" : "却下"}しました`, c.env.ALERT_WEBHOOK_URL);
+  return c.json({ ok: true, certificate_id: cert.id, status: newStatus });
 });
 
 // ---- public third-party verification: anyone can verify a certificate ----
 app.get("/v1/certificates/:id/verify", async (c) => {
   const cert = await c.env.DB.prepare("SELECT * FROM certificates WHERE id = ?").bind(c.req.param("id")).first<CertRow>();
   if (!cert) return c.json({ error: "certificate not found" }, 404);
-  const lastLog = await c.env.DB.prepare("SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY id DESC LIMIT 1")
+  const lastLog = await c.env.DB.prepare("SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY seq DESC LIMIT 1")
     .bind(cert.id).first<{ hash: string }>();
   return c.json({
     certificate_id: cert.id, status: cert.status,
@@ -985,13 +1068,21 @@ app.post("/v1/investigations", async (c) => {
     .bind(id, subject_type, subject_id, stage, reason ?? null, evidence ? JSON.stringify(evidence) : null, t).run();
   // confirmed disposition only on evidence — never on suspicion alone
   if (stage === "confirmed") {
+    let developerId: string | null = null;
     if (subject_type === "certificate") {
       await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").bind(subject_id).run();
-      await db.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL").bind(t, subject_id).run();
+      await voidCascade(db, subject_id, 0);
+      const cert = await db.prepare("SELECT agent_id FROM certificates WHERE id = ?").bind(subject_id).first<{ agent_id: string }>();
+      if (cert) {
+        const ag = await getAgent(db, cert.agent_id);
+        developerId = ag?.developer_id ?? null;
+      }
     } else if (subject_type === "agent") {
       const ag = await getAgent(db, subject_id);
+      if (ag) developerId = ag.developer_id ?? null;
+      // flat -5 penalty (floor 1) — never a BAN, rank drops naturally
       if (ag) {
-        const ns = Math.min(ag.score, 40);
+        const ns = Math.max(1, ag.score - 5);
         await setScore(db, ag.id, ns, "investigation", undefined, { delta: ns - ag.score, reason: reason ?? "investigation confirmed" });
       }
     } else if (subject_type === "entity") {
@@ -1001,6 +1092,17 @@ app.post("/v1/investigations", async (c) => {
         await db.prepare("UPDATE entities SET score = ?, violations = violations + 1 WHERE id = ?").bind(ns, subject_id).run();
         await db.prepare("INSERT INTO entity_score_history (entity_id, score, delta, reason, ref_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
           .bind(subject_id, ns, ns - (ent.score ?? 50), reason ?? "investigation confirmed", id, t).run();
+        if (ent.kind === "developer") developerId = subject_id;
+      }
+    }
+    // Group penalty: confirmed fraud hits ALL agents of the responsible
+    // developer uniformly (-5 points, floor 1). No automatic freeze/BAN.
+    if (developerId) {
+      const { results: sibs } = await db.prepare("SELECT id, score FROM agents WHERE developer_id = ?").bind(developerId).all<{ id: string; score: number }>();
+      for (const s of sibs ?? []) {
+        const ns = Math.max(1, s.score - 5);
+        if (ns !== s.score)
+          await setScore(db, s.id, ns, "developer_group_penalty", subject_id, { delta: ns - s.score, reason: `開発者${developerId}のconfirmed処分による一律減点` });
       }
     }
   }
