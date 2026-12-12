@@ -1224,7 +1224,9 @@ app.post("/v1/investigations", async (c) => {
   if (stage === "confirmed") {
     let developerId: string | null = null;
     if (subject_type === "certificate") {
-      await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed')").bind(subject_id).run();
+      // confirmed fraud rejects the cert in ANY live state — including
+      // pending_review (disputed/AI-gray) certs that manual review hasn't cleared.
+      await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','completed','pending_review')").bind(subject_id).run();
       await voidCascade(db, subject_id, 0);
       const cert = await db.prepare("SELECT agent_id FROM certificates WHERE id = ?").bind(subject_id).first<{ agent_id: string }>();
       if (cert) {
@@ -1238,6 +1240,15 @@ app.post("/v1/investigations", async (c) => {
       if (ag) {
         const ns = Math.max(1, ag.score - 5);
         await setScore(db, ag.id, ns, "investigation", undefined, { delta: ns - ag.score, reason: reason ?? "investigation confirmed" });
+        // confirmed fraud also rejects this agent's disputed certs still
+        // sitting in pending_review (they were isolated, never cleared)
+        const { results: disputed } = await db.prepare(
+          "SELECT id FROM certificates WHERE agent_id = ? AND status = 'pending_review'"
+        ).bind(subject_id).all<{ id: string }>();
+        for (const dc of disputed ?? []) {
+          const r = await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'pending_review'").bind(dc.id).run();
+          if ((r.meta?.changes ?? 0) > 0) await voidCascade(db, dc.id, 0);
+        }
       }
     } else if (subject_type === "entity") {
       const ent = await db.prepare("SELECT * FROM entities WHERE id = ?").bind(subject_id).first<any>();
@@ -1246,7 +1257,23 @@ app.post("/v1/investigations", async (c) => {
         await db.prepare("UPDATE entities SET score = ?, violations = violations + 1 WHERE id = ?").bind(ns, subject_id).run();
         await db.prepare("INSERT INTO entity_score_history (entity_id, score, delta, reason, ref_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
           .bind(subject_id, ns, ns - (ent.score ?? 50), reason ?? "investigation confirmed", id, t).run();
-        if (ent.kind === "developer") developerId = subject_id;
+        if (ent.kind === "developer") {
+          developerId = subject_id;
+          // developer-level confirmed fraud sweeps pending_review certs of
+          // every agent they own (same evidence bar as the group penalty)
+          const { results: dAgents } = await db.prepare(
+            "SELECT id FROM agents WHERE developer_id = ?"
+          ).bind(subject_id).all<{ id: string }>();
+          for (const da of dAgents ?? []) {
+            const { results: disputed } = await db.prepare(
+              "SELECT id FROM certificates WHERE agent_id = ? AND status = 'pending_review'"
+            ).bind(da.id).all<{ id: string }>();
+            for (const dc of disputed ?? []) {
+              const r = await db.prepare("UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'pending_review'").bind(dc.id).run();
+              if ((r.meta?.changes ?? 0) > 0) await voidCascade(db, dc.id, 0);
+            }
+          }
+        }
       }
     }
     // Group penalty: confirmed fraud hits ALL agents of the responsible
