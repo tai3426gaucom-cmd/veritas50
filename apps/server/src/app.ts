@@ -708,6 +708,24 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     res.json({ ok: true, certificate_id: cert.id, status: "rejected" });
   });
 
+  // ---- public third-party verification: anyone can verify a certificate ----
+  // Returns only non-sensitive fields + tamper-evident hashes. No auth.
+  app.get("/v1/certificates/:id/verify", (req, res) => {
+    const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(req.params.id) as CertRow | undefined;
+    if (!cert) return res.status(404).json({ error: "certificate not found" });
+    const lastLog = db.prepare(
+      "SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY id DESC LIMIT 1"
+    ).get(cert.id) as { hash: string } | undefined;
+    res.json({
+      certificate_id: cert.id, status: cert.status,
+      agent_id: cert.agent_id, amount_micro_usdc: cert.amount_micro_usdc,
+      currency: cert.currency, job_type: cert.job_type,
+      created_at: cert.created_at, completed_at: cert.completed_at, settled_at: cert.settled_at,
+      trace_id: cert.trace_id, payload_hash: cert.payload_hash,
+      audit_log_hash: lastLog?.hash ?? null, verified: true,
+    });
+  });
+
   app.get("/v1/payments/:id", (req, res) => {
     const agent = authenticate(req, res);
     if (!agent) return;
@@ -805,6 +823,9 @@ export function createApp(db: DB, opts: AppOptions = {}) {
               setScore(agent.id, newScore, "score_change", c.id, {
                 delta, reason: washTrade ? `清算確定（${washReason}のため加点なし）` : "清算確定・時間差監査パス",
               });
+            // chain settlement: allocations on the settled cert are finalized
+            db.prepare("UPDATE cert_allocations SET settled_at = ? WHERE cert_id = ? AND voided_at IS NULL AND settled_at IS NULL")
+              .run(now(), c.id);
           }
         }
       }
@@ -860,6 +881,14 @@ export function createApp(db: DB, opts: AppOptions = {}) {
       return res.status(400).json({ error: "subject_type (agent|entity|certificate) and subject_id required" });
     if (!["warning", "hold", "confirmed"].includes(stage))
       return res.status(400).json({ error: "stage must be warning|hold|confirmed" });
+    // two-step control: 'confirmed' disposition requires a prior 'hold'
+    // investigation on the same subject — no one-shot confirmed.
+    if (stage === "confirmed") {
+      const prior = db.prepare(
+        "SELECT 1 AS x FROM investigations WHERE subject_type = ? AND subject_id = ? AND stage = 'hold' LIMIT 1"
+      ).get(subject_type, subject_id);
+      if (!prior) return res.status(409).json({ error: "confirmed requires a prior 'hold' investigation on this subject" });
+    }
     const id = newId("inv");
     const t = now();
     db.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")

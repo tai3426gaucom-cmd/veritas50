@@ -326,6 +326,9 @@ async function runAudit(db: D1Database, webhookUrl?: string) {
             await setScore(db, agent.id, newScore, "score_change", c.id, {
               delta, reason: washTrade ? `清算確定（${washReason}のため加点なし）` : "清算確定・時間差監査パス",
             });
+          // chain settlement: allocations on the settled cert are finalized
+          await db.prepare("UPDATE cert_allocations SET settled_at = ? WHERE cert_id = ? AND voided_at IS NULL AND settled_at IS NULL")
+            .bind(nowSec(), c.id).run();
         }
       }
     }
@@ -894,6 +897,22 @@ app.post("/v1/payments/:id/dispute", async (c) => {
   return c.json({ ok: true, certificate_id: cert.id, status: "rejected" });
 });
 
+// ---- public third-party verification: anyone can verify a certificate ----
+app.get("/v1/certificates/:id/verify", async (c) => {
+  const cert = await c.env.DB.prepare("SELECT * FROM certificates WHERE id = ?").bind(c.req.param("id")).first<CertRow>();
+  if (!cert) return c.json({ error: "certificate not found" }, 404);
+  const lastLog = await c.env.DB.prepare("SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY id DESC LIMIT 1")
+    .bind(cert.id).first<{ hash: string }>();
+  return c.json({
+    certificate_id: cert.id, status: cert.status,
+    agent_id: cert.agent_id, amount_micro_usdc: cert.amount_micro_usdc,
+    currency: cert.currency, job_type: cert.job_type,
+    created_at: cert.created_at, completed_at: cert.completed_at, settled_at: cert.settled_at,
+    trace_id: cert.trace_id, payload_hash: cert.payload_hash,
+    audit_log_hash: lastLog?.hash ?? null, verified: true,
+  });
+});
+
 app.get("/v1/payments/:id", async (c) => {
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
@@ -953,6 +972,13 @@ app.post("/v1/investigations", async (c) => {
     return c.json({ error: "subject_type (agent|entity|certificate) and subject_id required" }, 400);
   if (!["warning", "hold", "confirmed"].includes(stage))
     return c.json({ error: "stage must be warning|hold|confirmed" }, 400);
+  // two-step control: 'confirmed' requires a prior 'hold' on the same subject
+  if (stage === "confirmed") {
+    const prior = await db.prepare(
+      "SELECT 1 AS x FROM investigations WHERE subject_type = ? AND subject_id = ? AND stage = 'hold' LIMIT 1"
+    ).bind(subject_type, subject_id).first();
+    if (!prior) return c.json({ error: "confirmed requires a prior 'hold' investigation on this subject" }, 409);
+  }
   const id = newId("inv");
   const t = nowSec();
   await db.prepare("INSERT INTO investigations (id, subject_type, subject_id, stage, reason, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
