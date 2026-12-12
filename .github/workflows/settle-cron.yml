@@ -10,7 +10,10 @@ name: settlement-cron
 #   VERITAS_MASTER_TOKEN
 #   ESCROW_ADDRESS      VeritasEscrow contract address
 #   USDC_ADDRESS        USDC token address (optional — auto-selected by chainId)
-#   OPERATOR_PRIVATE_KEY  deployer/owner EOA key (testnet only for now)
+#   OPERATOR_PRIVATE_KEY  deployer/owner EOA key (gas + escrow funder only —
+#                         has NO discretion over fund destinations in v2)
+#   ORACLE_PRIVATE_KEY    audit-engine signing key (sole verdict authority —
+#                         MUST be a different key than OPERATOR_PRIVATE_KEY)
 # Optional variables (Settings → Variables):
 #   STRICT_AUDIT_FEE_BPS  audit fee in bps applied to strict_audit certs (default 0)
 #   SETTLE_NETWORK        baseSepolia (default) | base
@@ -58,5 +61,6 @@ jobs:
           ESCROW_ADDRESS: ${{ secrets.ESCROW_ADDRESS }}
           USDC_ADDRESS: ${{ secrets.USDC_ADDRESS }}
           PRIVATE_KEY: ${{ secrets.OPERATOR_PRIVATE_KEY }}
+          ORACLE_PRIVATE_KEY: ${{ secrets.ORACLE_PRIVATE_KEY }}
           STRICT_AUDIT_FEE_BPS: ${{ vars.STRICT_AUDIT_FEE_BPS || '0' }}
           SETTLE_NETWORK: ${{ vars.SETTLE_NETWORK || 'baseSepolia' }}
