@@ -175,6 +175,44 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
       .to.be.revertedWithCustomError(escrow, "ExceedsTvlCap");
   });
 
+  it("two-step ownership: nominate → accept → old owner loses power", async () => {
+    const newOwner = stranger;
+    // no pending owner → accept reverts
+    await expect(escrow.connect(newOwner).acceptOwnership())
+      .to.be.revertedWithCustomError(escrow, "NotPendingOwner");
+    // owner nominates
+    await escrow.transferOwnership(newOwner.address);
+    expect(await escrow.pendingOwner()).to.equal(newOwner.address);
+    // nominee has NO power before accepting
+    await expect(escrow.connect(newOwner).setLimits(1n, 1n))
+      .to.be.revertedWithCustomError(escrow, "NotOwner");
+    // unrelated account cannot accept
+    await expect(escrow.connect(feeRecipient).acceptOwnership())
+      .to.be.revertedWithCustomError(escrow, "NotPendingOwner");
+    // nominee accepts → ownership moves
+    await escrow.connect(newOwner).acceptOwnership();
+    expect(await escrow.owner()).to.equal(newOwner.address);
+    expect(await escrow.pendingOwner()).to.equal(ethers.ZeroAddress);
+    // old owner loses ALL privileges
+    await expect(escrow.setLimits(1n, 1n))
+      .to.be.revertedWithCustomError(escrow, "NotOwner");
+    await expect(escrow.setFeeRecipient(stranger.address))
+      .to.be.revertedWithCustomError(escrow, "NotOwner");
+    // new owner can act
+    await escrow.connect(newOwner).setLimits(7n * MICRO, 0);
+    expect(await escrow.maxTxAmount()).to.equal(7n * MICRO);
+  });
+
+  it("transferOwnership rejects zero address and self-transfer", async () => {
+    await expect(escrow.transferOwnership(ethers.ZeroAddress))
+      .to.be.revertedWithCustomError(escrow, "ZeroAddress");
+    await expect(escrow.transferOwnership(owner.address))
+      .to.be.revertedWithCustomError(escrow, "NoPendingOwner");
+    // non-owner cannot nominate
+    await expect(escrow.connect(stranger).transferOwnership(stranger.address))
+      .to.be.revertedWithCustomError(escrow, "NotOwner");
+  });
+
   it("owner has NO usdc withdrawal path; recoverToken excludes USDC", async () => {
     await escrow.fund(50n * MICRO);
     // no emergencyWithdraw / withdraw exists — USDC only moves via verdicts

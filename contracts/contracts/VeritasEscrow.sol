@@ -57,6 +57,7 @@ contract VeritasEscrow {
     // ---- state ----
     IERC20 public immutable usdc;
     address public owner;          // gas relayer only — no fund discretion
+    address public pendingOwner;   // two-step ownership transfer (Ownable2Step pattern)
     address public oracle;         // AI/audit engine signer — sole verdict authority
     address public feeRecipient;   // receives committed feeBps (operator fee address)
     mapping(bytes32 => Certificate) public certificates;
@@ -77,6 +78,7 @@ contract VeritasEscrow {
     event OracleUpdated(address indexed previous, address indexed next);
     event LimitsUpdated(uint256 maxTxAmount, uint256 maxTvlCap);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed pendingOwner);
 
     error NotOwner();
     error NotOracleSigner();
@@ -96,6 +98,8 @@ contract VeritasEscrow {
     error ZeroAddress();
     error ZeroAmount();
     error ReentrantCall();
+    error NotPendingOwner();
+    error NoPendingOwner();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -277,9 +281,25 @@ contract VeritasEscrow {
         feeRecipient = newFeeRecipient;
     }
 
+    /// @notice Step 1 of ownership transfer (Ownable2Step). The current owner
+    ///         nominates `newOwner`; the nominee must then call
+    ///         {acceptOwnership} from that address. This prevents accidental
+    ///         or hostile ownership handover to an uncontrolled/wrong wallet —
+    ///         required for safe migration to a corporate wallet or multisig.
     function transferOwnership(address newOwner) external onlyOwner {
         if (newOwner == address(0)) revert ZeroAddress();
-        emit OwnershipTransferred(owner, newOwner);
-        owner = newOwner;
+        if (newOwner == owner) revert NoPendingOwner();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    /// @notice Step 2: the nominated pending owner accepts. Until this call,
+    ///         the old owner retains ALL privileges and the nominee has none.
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner || pendingOwner == address(0)) revert NotPendingOwner();
+        address previous = owner;
+        owner = msg.sender;
+        pendingOwner = address(0);
+        emit OwnershipTransferred(previous, msg.sender);
     }
 }
