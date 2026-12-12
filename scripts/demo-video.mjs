@@ -66,10 +66,16 @@ await sleep(3000); // hold Japanese UI
 await langSelect.selectOption("en");
 await sleep(2500); // back to English
 
-// ---------- Scene 2: alerts + frozen certificate approval ----------
+// ---------- Scene 2: Security tab — alerts + blacklist ----------
+const navBtn = (name) => page.locator(".nav-btn", { hasText: name }).first();
+await navBtn("Security").click();
+await sleep(1500);
 await scrollToText(page, "Alerts");
-await sleep(1200);
-await scrollToText(page, "Certificates");
+await sleep(1500);
+
+// ---------- Scene 3: Settlements tab — frozen certificate approval ----------
+await navBtn("Settlements").click();
+await sleep(1800);
 const approveBtn = page.getByRole("button", { name: "Approve" }).first();
 if (await approveBtn.count()) {
   await approveBtn.scrollIntoViewIfNeeded();
@@ -80,15 +86,26 @@ if (await approveBtn.count()) {
   await sleep(2000);
 }
 
-// ---------- Scene 3: tamper-evident audit log detail ----------
+// ---------- Scene 4: tamper-evident audit log detail ----------
+await navBtn("Security").click();
+await sleep(1500);
 await scrollToText(page, "Audit");
-const firstLogRow = page.locator("table tbody tr").last();
-await firstLogRow.scrollIntoViewIfNeeded();
-await sleep(1200);
-await firstLogRow.click(); // expand evidence detail
-await sleep(3500); // hold the JSON evidence view
+// audit table = the table inside the .table-wrap that follows the "Audit" h2
+const auditTable = page.locator('h2:has-text("Audit")').locator("xpath=following-sibling::div[1]//table");
+const auditRows = auditTable.locator("tbody tr");
+const rowCount = await auditRows.count();
+if (rowCount) {
+  const firstLogRow = auditRows.first();
+  await firstLogRow.scrollIntoViewIfNeeded();
+  await sleep(1200);
+  await firstLogRow.click(); // expand evidence detail
+  await sleep(3500); // hold the JSON evidence view
+} else {
+  await sleep(2000);
+}
 
-// ---------- Scene 4: guarantee lock + fee rules recap ----------
+// ---------- Scene 5: home top — guarantee lock + fee rules recap ----------
+await navBtn("Home").click();
 await smoothScroll(page, 0, 900, 220);
 await sleep(3500); // hold top cards: fee rules + guarantee locked
 
