@@ -13,7 +13,12 @@ import { ethers } from "hardhat";
 
 const ESCROW_ADDRESS = process.env.ESCROW_ADDRESS ?? "";
 const ACT_SETTLE = 1, ACT_VOID = 2, ACT_SLASH = 3;
-const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
+// USDC per chain — override with USDC_ADDRESS env for other networks
+const USDC_BY_CHAIN: Record<number, string> = {
+  84532: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", // Base Sepolia
+  8453: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  // Base mainnet
+  31337: process.env.MOCK_USDC_ADDRESS ?? "",
+};
 const AMT = 200_000n; // 0.2 USDC
 
 const ERC20 = ["function balanceOf(address) view returns (uint256)", "function approve(address,uint256) returns (bool)"];
@@ -29,8 +34,11 @@ async function main() {
   const feeRecipient = ethers.Wallet.createRandom().address;
   const payer = deployer.address; // operator float is the refund destination
 
+  const chainId = Number((await provider.getNetwork()).chainId);
+  const usdcAddr = process.env.USDC_ADDRESS ?? USDC_BY_CHAIN[chainId];
+  if (!usdcAddr) throw new Error(`no USDC address for chain ${chainId}; set USDC_ADDRESS`);
   const escrow = await ethers.getContractAt("VeritasEscrow", ESCROW_ADDRESS);
-  const usdc = new ethers.Contract(USDC, ERC20, deployer);
+  const usdc = new ethers.Contract(usdcAddr, ERC20, deployer);
   const bal = async (a: string) => usdc.balanceOf(a);
   const usd = (b: bigint) => (Number(b) / 1e6).toFixed(4);
 

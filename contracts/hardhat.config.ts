@@ -21,8 +21,9 @@ const config: HardhatUserConfig = {
       accounts,
     },
     // Base mainnet — USDC: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
+    // Prefer a dedicated RPC (ALCHEMY/INFURA) via BASE_RPC_URL env var.
     base: {
-      url: "https://mainnet.base.org",
+      url: process.env.BASE_RPC_URL ?? "https://mainnet.base.org",
       chainId: 8453,
       accounts,
     },
