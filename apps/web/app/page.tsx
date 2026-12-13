@@ -137,7 +137,10 @@ export default function Dashboard() {
   useEffect(() => {
     setLang((localStorage.getItem("veritas_lang") as Lang) ?? DEFAULT_LANG);
     setToken(localStorage.getItem("veritas_token") ?? "");
-    setMasterToken(localStorage.getItem("veritas_master_token") ?? "");
+    // Master token is never persisted — session memory only. Remove any
+    // stale value written by older builds.
+    localStorage.removeItem("veritas_master_token");
+    setMasterToken("");
     setTheme((localStorage.getItem("veritas_theme") as "dark" | "light") ?? "dark");
   }, []);
 
@@ -855,7 +858,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               </span>
               <div className="muted" style={{ marginTop: 6 }}>{t("guaranteeNote")}</div>
               <div className="row">
-                <input value={masterToken} onChange={e => { setMasterToken(e.target.value); localStorage.setItem("veritas_master_token", e.target.value); }}
+                <input value={masterToken} onChange={e => setMasterToken(e.target.value)}
                   placeholder={t("masterPh")} style={{ width: 260, maxWidth: "100%" }} />
                 <button className={flags?.guarantee_enabled ? "danger" : "secondary"} onClick={toggleGuarantee}>
                   {flags?.guarantee_enabled ? t("relock") : t("unlock")}
