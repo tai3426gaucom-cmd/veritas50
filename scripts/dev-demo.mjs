@@ -7,13 +7,15 @@ import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const jobs = [
-  ["API server (core)", "npm run dev:server"],
-  ["Parent console (web)", "npm run dev:web"],
+  // VERITAS_DEV=1 enables dev-token defaults; VERITAS_SEED_DEMO=1 enables
+  // demo data seeding — both are explicit opt-ins, never production defaults.
+  ["API server (core)", "npm run dev:server", { VERITAS_DEV: "1", VERITAS_SEED_DEMO: "1" }],
+  ["Parent console (web)", "npm run dev:web", {}],
 ];
 
-const procs = jobs.map(([label, cmd]) => {
+const procs = jobs.map(([label, cmd, env]) => {
   console.log(`\n=== starting ${label} ===`);
-  const p = spawn(cmd, { cwd: root, stdio: "inherit", shell: true });
+  const p = spawn(cmd, { cwd: root, stdio: "inherit", shell: true, env: { ...process.env, ...env } });
   p.on("exit", (code) => {
     console.log(`${label} exited (code ${code})`);
   });

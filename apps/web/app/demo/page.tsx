@@ -13,7 +13,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
  */
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787";
-const PARENT_TOKEN = process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token";
+// Parent token is never baked into the public bundle — read it from
+// localStorage at call time (set via the operator console first).
+const parentToken = () => (typeof window !== "undefined" ? localStorage.getItem("veritas_token") ?? "" : "");
 
 // ---- real Base Sepolia settlement (executed 2026-12-11) ----
 const SETTLEMENT = {
@@ -85,7 +87,7 @@ export default function DemoPage() {
 
   const refreshLogs = useCallback(async () => {
     try {
-      const r = await fetch(`${API}/v1/parent/audit/logs`, { headers: { "x-veritas-parent-token": PARENT_TOKEN } });
+      const r = await fetch(`${API}/v1/parent/audit/logs`, { headers: { "x-veritas-parent-token": parentToken() } });
       if (r.ok) setLogs((await r.json()).slice(0, 8));
     } catch { /* offline demo */ }
   }, []);

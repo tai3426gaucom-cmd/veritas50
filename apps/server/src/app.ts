@@ -119,8 +119,10 @@ function sanitizePayload(p: Record<string, unknown>): Record<string, unknown> {
 
 export function createApp(db: DB, opts: AppOptions = {}) {
   const now = opts.now ?? nowSec;
-  const parentToken = opts.parentToken ?? process.env.VERITAS_PARENT_TOKEN ?? "dev-parent-token";
-  const masterToken = opts.masterToken ?? process.env.VERITAS_MASTER_TOKEN ?? "dev-master-token";
+  // Fail closed: dev-token defaults only when VERITAS_DEV=1 is explicit.
+  const dev = process.env.VERITAS_DEV === "1";
+  const parentToken = opts.parentToken ?? process.env.VERITAS_PARENT_TOKEN ?? (dev ? "dev-parent-token" : undefined);
+  const masterToken = opts.masterToken ?? process.env.VERITAS_MASTER_TOKEN ?? (dev ? "dev-master-token" : undefined);
   const freeTierCalls = opts.freeTierCalls ?? FREE_TIER_MONTHLY_CALLS;
   const app = express();
   // CORS: allow the parent console (and any origin in dev) to call the API
@@ -281,7 +283,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     !!(db.prepare("SELECT enabled FROM system_flags WHERE key = ?").get(GUARANTEE_FLAG) as { enabled: number } | undefined)?.enabled;
 
   const requireMaster = (req: Request, res: Response): boolean => {
-    if (req.header("x-veritas-master-token") !== masterToken) {
+    if (!masterToken || req.header("x-veritas-master-token") !== masterToken) {
       res.status(401).json({ error: "invalid master token" });
       return false;
     }
@@ -289,7 +291,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
   };
 
   const requireParent = (req: Request, res: Response): boolean => {
-    if (req.header("x-veritas-parent-token") !== parentToken) {
+    if (!parentToken || req.header("x-veritas-parent-token") !== parentToken) {
       res.status(401).json({ error: "invalid parent token" });
       return false;
     }
@@ -684,7 +686,7 @@ export function createApp(db: DB, opts: AppOptions = {}) {
     const cert = db.prepare("SELECT * FROM certificates WHERE id = ?").get(req.params.id) as CertRow | undefined;
     if (!cert) return res.status(404).json({ error: "certificate not found" });
 
-    const parentOk = req.header("x-veritas-parent-token") === parentToken;
+    const parentOk = !!parentToken && req.header("x-veritas-parent-token") === parentToken;
     if (!parentOk) {
       const agent = authenticate(req, res);
       if (!agent) return;
