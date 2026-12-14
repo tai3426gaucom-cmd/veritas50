@@ -367,8 +367,8 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
   const scoreColor = (s: number) => (s >= 85 ? "var(--emerald)" : s >= 50 ? "var(--amber)" : "var(--red)");
 
   // ---- defense feed: security-relevant audit events, newest first ----
-  const DEF_KINDS = new Set(["audit_fail", "rate_limit_freeze", "strict_audit", "ai_fraud_flag", "blacklist", "settlement_reject", "violation", "violation_cascade"]);
-  const BLOCK_KINDS = new Set(["audit_fail", "rate_limit_freeze", "ai_fraud_flag", "blacklist", "settlement_reject"]);
+  const DEF_KINDS = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "strict_audit", "ai_fraud_flag", "blacklist", "settlement_reject", "violation", "violation_cascade"]);
+  const BLOCK_KINDS = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "ai_fraud_flag", "blacklist", "settlement_reject"]);
   const defenseEvents = logs.filter(l => DEF_KINDS.has(l.kind))
     .slice(-60).reverse().slice(0, 8);
 

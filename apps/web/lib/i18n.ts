@@ -1306,7 +1306,7 @@ const SCORE_KIND_KEY: Record<string, string> = {
   score_change: "skScoreChange", violation: "skViolation", violation_cascade: "skCascade", lock: "skLock", score_bonus: "skScoreBonus",
 };
 const LOG_KIND_KEY: Record<string, string> = {
-  register: "lkRegister", link: "lkLink", issue: "lkIssue", rate_limit_freeze: "lkFreeze",
+  register: "lkRegister", link: "lkLink", issue: "lkIssue", rate_limit_freeze: "lkFreeze", rate_limit_flag: "lkFreeze",
   complete: "lkComplete", expire: "lkExpire", audit_pass: "lkAuditPass", audit_fail: "lkAuditFail",
   policy: "lkPolicy", feature_flag: "lkFlag", parent_approve: "lkApprove", parent_reject: "lkReject",
 };
@@ -1341,8 +1341,8 @@ export function localizeAlert(kind: string, message: string, lang: Lang): string
   switch (kind) {
     case "rate_limit":
       return lang === "ja"
-        ? `10秒以内の連続リクエストを検知し証明書をフリーズ${certSuffix}`
-        : `2nd request within 10s detected — certificate frozen${certSuffix}`;
+        ? `同一取引パターンの連続リクエストを検知し証明書を検査保留${certSuffix}`
+        : `Identical payment pattern burst detected — certificate held for inspection${certSuffix}`;
     case "violation": {
       const reason = message.split(" (score")[0] ?? "";
       const localizedReason = localizeReason(reason, lang);
@@ -1375,9 +1375,10 @@ export function summarizeLogL(kind: string, payload: Record<string, unknown> | u
     case "issue":
       return `${usdc(p.amount_micro_usdc)} ${lang === "ja" ? "の証明書発行" : "certificate issued"} (${p.job_type} · ${lang === "ja" ? "時刻一致OK・署名有効" : "time-match OK · signature valid"})${ref}`;
     case "rate_limit_freeze":
+    case "rate_limit_flag":
       return lang === "ja"
-        ? `同一取引相手への10秒以内${p.pair_count ?? 15}回目のリクエストを検知し自動フリーズ${ref}`
-        : `Auto-frozen: ${p.pair_count ?? 15}th request to same recipient within 10s${ref}`;
+        ? `同一取引パターン（送信元×宛先×金額）の連続を検知し証明書を検査保留${ref}`
+        : `Identical payment pattern burst detected — certificate held for inspection${ref}`;
     case "complete":
       return `${lang === "ja" ? "完了報告：実行証拠ハッシュ記録" : "Completion: execution evidence hash recorded"} (result_hash=${short(p.result_hash ?? p.result ? "hash" : null)})${ref}`;
     case "expire": return `${lang === "ja" ? "SLA納期タイムアウトにより証明書を自動無効化" : "Certificate auto-invalidated on SLA timeout"}${ref}`;

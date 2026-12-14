@@ -2,7 +2,6 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
   sha256Hex, hmacHex, randomSecret, newId, verifySignature,
-  RATE_LIMIT_WINDOW_SEC,
 } from "./crypto";
 import {
   slaDeadline, tierOf, publicView, applyViolation,
@@ -74,8 +73,8 @@ function summarizeLog(kind: string, payloadRaw: string, refId: string | null): s
     case "link": return `親AI連携：parent=${p.parent ?? "-"}`;
     case "issue":
       return `${usdc(p.amount_micro_usdc)} の証明書発行（${p.job_type}・時刻一致OK・署名有効）${ref}`;
-    case "rate_limit_freeze":
-      return `10秒以内の連続リクエスト検知により自動フリーズ${ref}`;
+    case "rate_limit_flag":
+      return `同一取引パターン（送信元×宛先×金額）の連続検知 → 証明書を検査保留${ref}`;
     case "complete":
       return `完了報告：実行証拠ハッシュ記録（result_hash=${short(p.result_hash)}）${ref}`;
     case "expire": return `SLA納期タイムアウトにより証明書を自動無効化${ref}`;
@@ -732,12 +731,6 @@ app.post("/v1/payments/request", async (c) => {
   if ((inflight?.c ?? 0) >= 30)
     return c.json({ error: "too many in-flight payments (max 30); complete or let them expire" }, 429);
 
-  // Cross-certificate rate guard: >30 requests/60s per agent.
-  const recentAgent = await db.prepare("SELECT COUNT(*) c FROM certificates WHERE agent_id = ? AND created_at > ?")
-    .bind(agent.id, t - 60).first<{ c: number }>();
-  if ((recentAgent?.c ?? 0) >= 40)
-    return c.json({ error: "rate limit: too many payment requests" }, 429);
-
   const rawBody = (c as any).veritasRawBody ?? "";
   const payloadHash = await sha256Hex(rawBody);
   const instructionHash =
@@ -745,25 +738,37 @@ app.post("/v1/payments/request", async (c) => {
       ? parent_instruction_hash
       : await sha256Hex(`implicit-instruction|${agent.id}|${t}`);
 
-  // ---- pair-based velocity guard: same agent → same recipient, 10s window ----
-  // 1–4 req/10s: pass · 5–14: pass + strict-audit mode · 15+: freeze + alert
-  const PAIR_STRICT_MIN = 5;
-  const PAIR_FREEZE_AT = 15;
-  const pairScope = `pair:${agent.id}:${(await sha256Hex(payeeNorm)).slice(0, 24)}`;
-  const prior = await db.prepare(
+  // ---- same-pattern velocity guard ----
+  // Pattern = sender agent × recipient × amount × job_type. ONLY identical
+  // repeated requests count — normal consecutive payments to DIFFERENT
+  // counterparties are never throttled.
+  //   ≥15 identical requests /10s → anomaly flag → pending_review (AI check)
+  //   ≥40 identical requests /60s → 429 reject (no certificate issued)
+  const PAIR_REVIEW_AT = 15;
+  const PAIR_REJECT_AT = 40;
+  const pairScope = `pair:${agent.id}:${(await sha256Hex(payeeNorm)).slice(0, 24)}:${amount_micro_usdc}:${job_type}`;
+  const prior10 = await db.prepare(
     "SELECT COUNT(*) c FROM rate_events WHERE scope = ? AND created_at > ?"
-  ).bind(pairScope, t - RATE_LIMIT_WINDOW_SEC).first<{ c: number }>();
-  const pairCount = (prior?.c ?? 0) + 1;
+  ).bind(pairScope, t - 10).first<{ c: number }>();
+  const prior60 = await db.prepare(
+    "SELECT COUNT(*) c FROM rate_events WHERE scope = ? AND created_at > ?"
+  ).bind(pairScope, t - 60).first<{ c: number }>();
+  const pairCount10 = (prior10?.c ?? 0) + 1;
+  const pairCount60 = (prior60?.c ?? 0) + 1;
   await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)")
     .bind(pairScope, agent.id, t).run();
 
-  const rateHit = pairCount >= PAIR_FREEZE_AT;
-  const strictAudit = !rateHit && pairCount >= PAIR_STRICT_MIN;
+  if (pairCount60 >= PAIR_REJECT_AT)
+    return c.json({ error: "rate limit: identical payment pattern too frequent" }, 429);
+
+  const anomalyFlag = pairCount10 >= PAIR_REVIEW_AT;
 
   const certId = newId("cert");
   const traceId = newId("trc");
-  const status = rateHit ? "frozen" : "issued";
-  const deadline = rateHit ? null : slaDeadline(job_type, t);
+  // Anomaly-flagged certs are HELD for inspection (pending_review), never
+  // frozen and never scored against the agent.
+  const status = anomalyFlag ? "pending_review" : "issued";
+  const deadline = anomalyFlag ? null : slaDeadline(job_type, t);
 
   // ① payment/certificate fee: 0.8% standard, 0.5% for owner-linked agents
   // whose parent group settled > $10k in the last 30 days (volume tier).
@@ -777,15 +782,15 @@ app.post("/v1/payments/request", async (c) => {
      VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
-    feeMicro, strictAudit ? 1 : 0, traceId, payeeNorm, request_key ?? null,
-    rateHit ? null : t + 6 * 3600, t).run();
+    feeMicro, 0, traceId, payeeNorm, request_key ?? null,
+    anomalyFlag ? null : t + 6 * 3600, t).run();
 
   // ---- grace-period credit: unsettled completed certs' available value can
   // back new payment requests without waiting 6h. Allocations record the draw
   // (to_ref = this child cert); a parent void cascades to freeze this cert.
   // Restricted rank gets NO credit line (enforced above).
   let creditUsed = 0;
-  if (!rateHit && tierOf(agent.score) !== "restricted") {
+  if (!anomalyFlag && tierOf(agent.score) !== "restricted") {
     const { results: creditCerts } = await db.prepare(
       "SELECT id, amount_micro_usdc FROM certificates WHERE agent_id = ? AND status = 'completed' AND settled_at IS NULL ORDER BY created_at"
     ).bind(agent.id).all<{ id: string; amount_micro_usdc: number }>();
@@ -812,22 +817,18 @@ app.post("/v1/payments/request", async (c) => {
   }
 
   await appendLog(db, {
-    agentId: agent.id, parentId: agent.parent_id, kind: rateHit ? "rate_limit_freeze" : "issue",
+    agentId: agent.id, parentId: agent.parent_id,
+    kind: anomalyFlag ? "rate_limit_flag" : "issue",
     refId: certId,
-    payload: { amount_micro_usdc, job_type, payee: maskPayee(payee), memo_hash: memo ? await sha256Hex(String(memo)) : null, instruction_hash: instructionHash, trace_id: traceId, pair_count: pairCount },
+    payload: { amount_micro_usdc, job_type, payee: maskPayee(payee), memo_hash: memo ? await sha256Hex(String(memo)) : null, instruction_hash: instructionHash, trace_id: traceId, pair_count_10s: pairCount10, pair_count_60s: pairCount60 },
   });
-
-  if (strictAudit) {
-    await appendLog(db, {
-      agentId: agent.id, parentId: agent.parent_id, kind: "strict_audit", refId: certId,
-      payload: { count: pairCount, payee: maskPayee(payee), trace_id: traceId },
-    });
-  }
 
   // ---- AI real-time fraud screen: 2-stage escalation (Workers AI) ----
   // Stage 1 (all certs): cheap llama-3.1-8b -> YES / NO / GRAY.
   // Stage 2 (GRAY, or amount >= $10, or agent score < 60): llama-3.1-70b.
-  // Any YES verdict freezes the cert.
+  // YES rejects/holds ONLY this certificate — it NEVER deducts score.
+  // NO releases velocity-flagged certs back to 'issued'.
+  // GRAY holds in pending_review for investigation.
   const aiScreen = async () => {
     const ai = c.env.AI;
     if (!ai) return;
@@ -895,30 +896,39 @@ app.post("/v1/payments/request", async (c) => {
         });
       }
 
+      // Clean NO verdict: release velocity-flagged certs (pending_review →
+      // issued) so a false-positive burst flag doesn't kill a legit payment.
+      if (!suspicious && !gray) {
+        const flagged = await db.prepare(
+          "SELECT 1 AS x FROM audit_logs WHERE kind = 'rate_limit_flag' AND ref_id = ? LIMIT 1"
+        ).bind(certId).first();
+        if (flagged) {
+          const dl = slaDeadline(job_type, nowSec());
+          const rel = await db.prepare(
+            "UPDATE certificates SET status = 'issued', sla_deadline = ?, settle_after = ? WHERE id = ? AND status = 'pending_review'"
+          ).bind(dl, nowSec() + 6 * 3600, certId).run();
+          if ((rel.meta?.changes ?? 0) > 0)
+            await appendLog(db, {
+              agentId: agent.id, parentId: agent.parent_id, kind: "ai_review_clear", refId: certId,
+              payload: { trace_id: traceId, stage1: first || "error", escalated: needsStage2 },
+            });
+        }
+      }
+
       if (suspicious) {
-        // Confirmed fraud/injection: reject ONLY this certificate (refund
-        // path) and drop the agent + its owner-linked family into the
-        // public "High Risk" rank in one hit — no account freeze.
+        // YES verdict: block THIS transaction only (reject the certificate).
+        // NO score deduction — a false positive must never hurt the agent.
         const rejected = await db.prepare(
-          "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status = 'issued'"
+          "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','pending_review')"
         ).bind(certId).run();
         await voidCascade(db, certId, 0);
         if ((rejected.meta?.changes ?? 0) > 0) {
-          await db.prepare("UPDATE agents SET violations = violations + 1 WHERE id = ?").bind(agent.id).run();
           await appendLog(db, {
             agentId: agent.id, parentId: agent.parent_id, kind: "ai_fraud_flag", refId: certId,
-            payload: { trace_id: traceId, verdict: "suspicious", stage1: first || "error", escalated: needsStage2 },
+            payload: { trace_id: traceId, verdict: "suspicious", stage1: first || "error", escalated: needsStage2, score_penalty: false },
           });
-          const family = await db.prepare(
-            "SELECT id, score, parent_id FROM agents WHERE id = ? OR parent_id = ? OR id = ?"
-          ).bind(agent.id, agent.parent_id ?? "", agent.parent_id ?? "").all<{ id: string; score: number; parent_id: string | null }>();
-          for (const m of family.results ?? []) {
-            const dropped = Math.min(m.score, 40);
-            if (dropped !== m.score)
-              await setScore(db, m.id, dropped, "ai_fraud", certId, { delta: dropped - m.score, reason: "AI監視：詐欺/インジェクション確定" });
-          }
           await alert(db, agent.id, agent.parent_id, "ai_fraud",
-            `Workers AIが証明書 ${certId} を不正送金と判定：証明書を却下し関連アカウントをHigh Risk化しました`, c.env.ALERT_WEBHOOK_URL);
+            `Workers AIが証明書 ${certId} を不正送金の疑いと判定：証明書のみ却下しました（スコア減点なし）`, c.env.ALERT_WEBHOOK_URL);
         }
       }
     } catch (e) {
@@ -931,20 +941,21 @@ app.post("/v1/payments/request", async (c) => {
     aiScreen().catch(() => {});
   }
 
-  if (rateHit) {
+  if (anomalyFlag) {
     await alert(db, agent.id, agent.parent_id, "rate_limit",
-      `同一取引相手への10秒以内${pairCount}回目のリクエストを検知し証明書 ${certId} をフリーズしました（要検査）`, c.env.ALERT_WEBHOOK_URL);
-    return c.json({ certificate_id: certId, status: "frozen", reason: "rate_limit", message: "parent approval required", trace_id: traceId }, 202);
+      `同一取引パターン（送信元×宛先×金額×ジョブ）の10秒以内${pairCount10}回目を検知：証明書 ${certId} を検査保留（pending_review）に回しました`, c.env.ALERT_WEBHOOK_URL);
+    return c.json({ certificate_id: certId, status: "pending_review", reason: "velocity_anomaly",
+      message: "identical payment pattern burst detected — held for AI inspection", trace_id: traceId }, 202);
   }
   return c.json({
     certificate_id: certId, status: "issued",
-    sla_deadline: deadline, expires_at: deadline, settle_after: rateHit ? null : t + 6 * 3600,
+    sla_deadline: deadline, expires_at: deadline, settle_after: t + 6 * 3600,
     credit_used_micro_usdc: creditUsed,
     amount_micro_usdc, job_type, score_at_issue: agent.score,
     payment_fee_micro_usdc: feeMicro,
     platform_fee_bps: feeBps,
     trace_id: traceId,
-    strict_audit: strictAudit,
+    strict_audit: false,
   }, 201);
 });
 
@@ -1995,8 +2006,8 @@ async function seedDemoIfEmpty(db: D1Database): Promise<boolean> {
     payload: { amount_micro_usdc: 800_000, job_type: "medium", payee: "vendor-demo-2", memo_hash: null, instruction_hash: c3.instructionHash, trace_id: c3.traceId } });
 
   const c4 = await mkCert(workerB, { amount: 640_000, job: "light", status: "frozen", createdAt: t - 7200, deadline: null, scoreAtIssue: 50 });
-  await appendLog(db, { agentId: workerB, parentId, kind: "rate_limit_freeze", refId: c4.id,
-    payload: { amount_micro_usdc: 640_000, job_type: "light", payee: "vendor-b", memo_hash: null, instruction_hash: c4.instructionHash, trace_id: c4.traceId } });
+  await appendLog(db, { agentId: workerB, parentId, kind: "rate_limit_flag", refId: c4.id,
+    payload: { amount_micro_usdc: 640_000, job_type: "light", payee: "vendor-b", memo_hash: null, instruction_hash: c4.instructionHash, trace_id: c4.traceId, pair_count_10s: 15, pair_count_60s: 15 } });
   await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)").bind(`pair:${workerB}:vendor-b`, workerB, t - 7200).run();
   await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)").bind(`pair:${workerB}:vendor-b`, workerB, t - 7199).run();
 
