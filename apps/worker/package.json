@@ -11,7 +11,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply veritas50-db --remote",
     "typecheck": "tsc --noEmit",
     "test:smoke": "node test/smoke.mjs",
-    "test:auth": "tsx --test test/auth.test.ts"
+    "test:auth": "tsx --test test/*.test.ts"
   },
   "dependencies": {
     "hono": "^4.7.0"
