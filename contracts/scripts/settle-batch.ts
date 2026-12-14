@@ -40,13 +40,18 @@ import { ethers } from "hardhat";
  *   STRICT_AUDIT_FEE_BPS    0 or 1500 (15%) — applied to strict_audit certs
  *   CERT_DEADLINE_SEC       on-chain auto-void deadline offset (default 30d)
  *   CERT_IDS                comma-separated ids to settle only those
- *   DRY_RUN=1               process.env.ALLOW_OPERATOR_ADVANCE=1 必須（C案: 運営立て替えはデフォルト無効）
+ *   DRY_RUN=1               print the plan without sending transactions
  *   ALLOW_OPERATOR_ADVANCE=1  opt-in to operator-prefunded settlement
  *
- * C案（非カストディ信用格付け）では、運営がUSDCを立て替えて顧客支払いを
- * 代行するフローは法務リスク（与信・資金移動業該当の可能性）のため無効。
- * このフラグが無い限り chain-queue の取得・オンチェーン登録・fund・
- * settle を一切実行しない。Phase-2でpayer-side fundingを実装した後に解放。
+ * v3 payer-lock flow (default, no flag needed):
+ *   Certificates locked on-chain via lockCertificate() already hold the
+ *   PAYER's USDC inside the escrow (onchain.payer != deployer). These are
+ *   settled with oracle approval + batchSettle only — zero operator funds.
+ *
+ * Legacy operator-advance flow (LOCKED by default):
+ *   Certs NOT funded by a payer lock would be paid from the operator's
+ *   own escrow float — a credit/money-transmission risk. They are skipped
+ *   unless ALLOW_OPERATOR_ADVANCE=1 is set.
  *
  * Usage:
  *   ESCROW_ADDRESS=0x... PRIVATE_KEY=0x... ORACLE_PRIVATE_KEY=0x... \
@@ -69,8 +74,9 @@ const CERT_DEADLINE_SEC = Number(process.env.CERT_DEADLINE_SEC ?? 30 * 86400);
 const DRY_RUN = process.env.DRY_RUN === "1";
 // Operator-advance settlement is LOCKED by default: paying customer
 // certificates out of the operator's own escrow float is a credit/
-// money-transmission risk. Only runs when explicitly re-enabled for a
-// future phase (e.g. after payer-side funding is implemented on-chain).
+// money-transmission risk. Payer-locked certs (v3 lockCertificate) are
+// ALWAYS settleable — they carry the payer's own USDC. Only unfunded certs
+// require this flag.
 const ALLOW_OPERATOR_ADVANCE = process.env.ALLOW_OPERATOR_ADVANCE === "1";
 
 const USDC_BY_CHAIN: Record<number, string> = {
@@ -127,11 +133,6 @@ function resolvePayee(cert: ChainQueueCert): string | null {
 
 async function main() {
   if (!ESCROW_ADDRESS) throw new Error("ESCROW_ADDRESS env var is required");
-  if (!ALLOW_OPERATOR_ADVANCE && !DRY_RUN)
-    throw new Error(
-      "Operator-funded settlement is disabled (credit/money-transmission risk). " +
-      "Set ALLOW_OPERATOR_ADVANCE=1 to re-enable, or run with DRY_RUN=1 to plan only."
-    );
   const oracleKey = process.env.ORACLE_PRIVATE_KEY;
   if (!oracleKey) throw new Error("ORACLE_PRIVATE_KEY env var is required (v2 oracle-gated settlement)");
   if (!PARENT_TOKEN || !MASTER_TOKEN)
@@ -171,7 +172,7 @@ async function main() {
   };
 
   // ---- resolve payees & on-chain registration state ----
-  const payable: { cert: ChainQueueCert; certId: string; payee: string; amount: bigint; feeBps: number; registered: boolean }[] = [];
+  const payable: { cert: ChainQueueCert; certId: string; payee: string; payer: string; amount: bigint; feeBps: number; registered: boolean; lockedFunded: boolean }[] = [];
   const skipped: { cert: ChainQueueCert; reason: string }[] = [];
   for (const cert of certs) {
     const certId = ethers.id(cert.id); // keccak256("cert_…") — deterministic certId
@@ -180,25 +181,44 @@ async function main() {
     const onchain = await escrow.certificates(certId);
     if (onchain.settled) { skipped.push({ cert, reason: "already settled on-chain" }); continue; }
     if (onchain.voided) { skipped.push({ cert, reason: "voided on-chain" }); continue; }
+    const registered = onchain.payee !== ethers.ZeroAddress;
+    // v3 payer-lock: a cert registered by lockCertificate has the PAYER's own
+    // USDC already inside the escrow (payer != deployer). Legacy
+    // registerCertificate always uses payer = deployer (operator float).
+    const lockedFunded = registered && onchain.payer.toLowerCase() !== deployer.address.toLowerCase();
     payable.push({
-      cert, certId, payee,
+      cert, certId, payee, payer: onchain.payer,
       amount: BigInt(cert.amount_micro_usdc),
       feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : PLATFORM_FEE_BPS,
-      registered: onchain.payee !== ethers.ZeroAddress,
+      registered, lockedFunded,
     });
   }
   for (const s of skipped) console.log(`  SKIP ${s.cert.id}: ${s.reason}`);
-  if (payable.length === 0) { console.log("nothing to settle"); return; }
 
-  const total = payable.reduce((s, p) => s + p.amount, 0n);
-  console.log(`payable: ${payable.length} cert(s), total ${(Number(total) / 1e6).toFixed(2)} USDC`);
+  // Split: payer-locked certs always settle (their USDC is already escrowed).
+  // Unfunded certs would need the operator float → gated by ALLOW_OPERATOR_ADVANCE.
+  const lockedOk = payable.filter((p) => p.lockedFunded);
+  const needsAdvance = payable.filter((p) => !p.lockedFunded);
+  const advanceBlocked = !ALLOW_OPERATOR_ADVANCE && !DRY_RUN ? needsAdvance : [];
+  const settleList = [...lockedOk, ...(advanceBlocked.length ? [] : needsAdvance)];
+  for (const p of advanceBlocked)
+    console.log(`  SKIP ${p.cert.id}: operator-advance disabled (set ALLOW_OPERATOR_ADVANCE=1 to enable legacy float settlement)`);
+  if (settleList.length === 0) { console.log("nothing to settle"); return; }
 
-  // ---- ensure escrow is funded ----
+  const total = settleList.reduce((s, p) => s + p.amount, 0n);
+  const lockedSum = lockedOk.reduce((s, p) => s + p.amount, 0n);
+  console.log(`payable: ${settleList.length} cert(s) — ${lockedOk.length} payer-locked, ${settleList.length - lockedOk.length} operator-advance; total ${(Number(total) / 1e6).toFixed(2)} USDC`);
+
+  // ---- ensure the OPERATOR POOL covers only advance-settled certs ----
+  // Locked certs' USDC is already in the contract and must NOT be counted
+  // as available float for other certificates.
+  const advanceTotal = settleList.filter((p) => !p.lockedFunded).reduce((s, p) => s + p.amount, 0n);
   const escrowBal = await usdc.balanceOf(ESCROW_ADDRESS);
-  if (escrowBal < total) {
-    const needed = total - escrowBal;
+  const poolAvailable = escrowBal > lockedSum ? escrowBal - lockedSum : 0n;
+  if (advanceTotal > poolAvailable) {
+    const needed = advanceTotal - poolAvailable;
     const deployerBal = await usdc.balanceOf(deployer.address);
-    console.log(`escrow USDC ${(Number(escrowBal) / 1e6).toFixed(2)} < required ${(Number(total) / 1e6).toFixed(2)} — topping up ${(Number(needed) / 1e6).toFixed(2)}`);
+    console.log(`operator pool ${(Number(poolAvailable) / 1e6).toFixed(2)} < advance-required ${(Number(advanceTotal) / 1e6).toFixed(2)} — topping up ${(Number(needed) / 1e6).toFixed(2)}`);
     if (deployerBal < needed)
       throw new Error(`deployer USDC balance ${(Number(deployerBal) / 1e6).toFixed(2)} < needed ${(Number(needed) / 1e6).toFixed(2)} — fund the deployer wallet first`);
     if (DRY_RUN) { console.log("DRY_RUN: would approve+fund escrow"); }
@@ -211,10 +231,11 @@ async function main() {
     }
   }
 
-  // ---- register unregistered certificates (params committed immutably) ----
+  // ---- register unregistered ADVANCE certificates only ----
+  // Payer-locked certs are already registered on-chain by lockCertificate.
   const deadline = BigInt(Math.floor(Date.now() / 1000) + CERT_DEADLINE_SEC);
-  const toRegister = payable.filter((p) => !p.registered);
-  console.log(`registerCertificate: ${toRegister.length} new, ${payable.length - toRegister.length} already registered (payer=${deployer.address}, deadline=+${CERT_DEADLINE_SEC}s)`);
+  const toRegister = settleList.filter((p) => !p.registered);
+  console.log(`registerCertificate: ${toRegister.length} advance cert(s) to register (payer=${deployer.address}, deadline=+${CERT_DEADLINE_SEC}s)`);
   for (const p of toRegister) {
     if (DRY_RUN) { console.log(`  DRY_RUN register ${p.cert.id} → payee ${p.payee} amount ${p.amount} feeBps ${p.feeBps}`); continue; }
     const tx = await escrow.registerCertificate(p.certId, deployer.address, p.payee, p.amount, p.feeBps, deadline);
@@ -222,8 +243,8 @@ async function main() {
     console.log(`  registered ${p.cert.id} tx ${tx.hash}`);
   }
 
-  // ---- oracle approvals (SETTLE verdict for every payable cert) ----
-  for (const p of payable) {
+  // ---- oracle approvals (SETTLE verdict for every settleable cert) ----
+  for (const p of settleList) {
     const already = await escrow.approvals(p.certId, ACT_SETTLE);
     if (already) continue;
     if (DRY_RUN) { console.log(`  DRY_RUN approve SETTLE ${p.cert.id}`); continue; }
@@ -234,8 +255,8 @@ async function main() {
   }
 
   // ---- batch settle (owner = gas relayer; contract enforces oracle approval) ----
-  for (let i = 0; i < payable.length; i += BATCH_SIZE) {
-    const chunk = payable.slice(i, i + BATCH_SIZE);
+  for (let i = 0; i < settleList.length; i += BATCH_SIZE) {
+    const chunk = settleList.slice(i, i + BATCH_SIZE);
     const ids = chunk.map((p) => p.certId);
     const certIds = chunk.map((p) => p.cert.id);
     const amount = chunk.reduce((s, p) => s + p.amount, 0n);

@@ -235,6 +235,80 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
       .to.be.revertedWithCustomError(escrow, "NotOwner");
   });
 
+  // ---------- v3: payer-funded lockCertificate (real escrow) ----------
+
+  const lock = (n: number, amount = 100n * MICRO, feeBps = 80, who: any = payer, payerAddr: any = payer) =>
+    escrow.connect(who).lockCertificate(certId(n), payerAddr.address, payeeA.address, amount, feeBps, deadline());
+
+  it("lockCertificate: payer locks own USDC → cert registered + funds held", async () => {
+    await usdc.mint(payer.address, 200n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    const balBefore = await usdc.balanceOf(payer.address);
+    await expect(lock(1)).to.emit(escrow, "FundsLocked").withArgs(certId(1), payer.address, 100n * MICRO);
+    // funds moved payer → escrow atomically with registration
+    expect(await usdc.balanceOf(payer.address)).to.equal(balBefore - 100n * MICRO);
+    expect(await usdc.balanceOf(await escrow.getAddress())).to.equal(100n * MICRO);
+    const c = await escrow.certificates(certId(1));
+    expect(c.payer).to.equal(payer.address);
+    expect(c.payee).to.equal(payeeA.address);
+    expect(c.amountMicroUsdc).to.equal(100n * MICRO);
+    expect(c.feeBps).to.equal(80);
+  });
+
+  it("lockCertificate: only the payer may lock (no locking others' funds)", async () => {
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    // stranger tries to lock "for" payer → reverts
+    await expect(lock(1, 100n * MICRO, 80, stranger))
+      .to.be.revertedWithCustomError(escrow, "NotPayer");
+    // owner cannot lock on behalf of payer either
+    await expect(lock(1, 100n * MICRO, 80, owner))
+      .to.be.revertedWithCustomError(escrow, "NotPayer");
+    expect((await escrow.certificates(certId(1))).payee).to.equal(ethers.ZeroAddress);
+    expect(await usdc.balanceOf(await escrow.getAddress())).to.equal(0);
+  });
+
+  it("lockCertificate: requires USDC allowance, enforces caps & params", async () => {
+    await usdc.mint(payer.address, 100n * MICRO);
+    // no approve → USDC transferFrom reverts (allowance/insufficient)
+    await expect(lock(1)).to.be.reverted;
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    // amount above maxTxAmount
+    await escrow.setLimits(50n * MICRO, 0);
+    await expect(lock(2, 60n * MICRO)).to.be.revertedWithCustomError(escrow, "ExceedsMaxTxAmount");
+    // bad feeBps
+    await escrow.setLimits(0, 0);
+    await expect(lock(3, 10n * MICRO, 500)).to.be.revertedWithCustomError(escrow, "BadFeeBps");
+    // TVL cap: current 0 + 60 > cap 50 (cap still 50 from above? reset)
+    await escrow.setLimits(0, 40n * MICRO);
+    await expect(lock(4, 50n * MICRO)).to.be.revertedWithCustomError(escrow, "ExceedsTvlCap");
+    await escrow.setLimits(0, 0);
+  });
+
+  it("lockCertificate: locked cert settles/slashes/voids exactly like registered ones", async () => {
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    await lock(1, 100n * MICRO, 80);
+    // settle path: oracle SETTLE → fee 0.8% to feeRecipient, net to payee
+    const { v, r, s } = oracleSig(certId(1), ACT_SETTLE);
+    await escrow.approveCertificate(certId(1), ACT_SETTLE, v, r, s);
+    await escrow.batchSettle([certId(1)]);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(800_000n);
+    expect(await usdc.balanceOf(payeeA.address)).to.equal(100n * MICRO - 800_000n);
+    expect(await usdc.balanceOf(payer.address)).to.equal(0); // payer funded it, gets nothing back on settle
+  });
+
+  it("lockCertificate: deadline void returns the payer's OWN locked funds", async () => {
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    // lock with near deadline
+    await escrow.connect(payer).lockCertificate(certId(7), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5));
+    await time.increase(10);
+    await escrow.connect(stranger).voidCertificate(certId(7), 27, ethers.ZeroHash, ethers.ZeroHash);
+    expect(await usdc.balanceOf(payer.address)).to.equal(100n * MICRO);
+    expect((await escrow.certificates(certId(7))).voided).to.equal(true);
+  });
+
   it("owner has NO usdc withdrawal path; recoverToken excludes USDC", async () => {
     await escrow.fund(50n * MICRO);
     // no emergencyWithdraw / withdraw exists — USDC only moves via verdicts

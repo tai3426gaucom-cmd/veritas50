@@ -71,6 +71,7 @@ contract VeritasEscrow {
     bool private _locked;
 
     event CertificateRegistered(bytes32 indexed certId, address indexed payer, address indexed payee, uint256 amount, uint16 feeBps, uint64 deadline);
+    event FundsLocked(bytes32 indexed certId, address indexed payer, uint256 amount);
     event OracleApproved(bytes32 indexed certId, uint8 action);
     event Settled(bytes32 indexed certId, address indexed payee, uint256 netAmount, uint256 feeAmount);
     event Slashed(bytes32 indexed certId, address indexed payer, uint256 refundAmount, uint256 feeAmount);
@@ -102,6 +103,8 @@ contract VeritasEscrow {
     error ReentrantCall();
     error NotPendingOwner();
     error NoPendingOwner();
+    error NotPayer();
+    error LockTransferFailed();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -156,6 +159,41 @@ contract VeritasEscrow {
             feeBps: feeBps, deadline: deadline, settled: false, voided: false
         });
         emit CertificateRegistered(certId, payer, payee, amountMicroUsdc, feeBps, deadline);
+    }
+
+    /// @notice Payer-funded lock (v3 real escrow): the payer pulls their OWN
+    ///         USDC into the escrow and registers the certificate atomically.
+    ///         Only `msg.sender == payer` may lock — nobody can lock or
+    ///         redirect another wallet's funds. After this call the cert is
+    ///         indistinguishable from an owner-registered one for settle /
+    ///         slash / void purposes; the difference is the USDC is already
+    ///         held by the contract (no operator float needed).
+    function lockCertificate(
+        bytes32 certId,
+        address payer,
+        address payee,
+        uint256 amountMicroUsdc,
+        uint16 feeBps,
+        uint64 deadline
+    ) external nonReentrant {
+        if (msg.sender != payer) revert NotPayer();
+        if (payer == address(0) || payee == address(0)) revert ZeroAddress();
+        if (amountMicroUsdc == 0) revert ZeroAmount();
+        if (amountMicroUsdc > maxTxAmount) revert ExceedsMaxTxAmount(amountMicroUsdc, maxTxAmount);
+        if (feeBps != 0 && feeBps != PLATFORM_FEE_BPS && feeBps != SPECIAL_FEE_BPS)
+            revert BadFeeBps(feeBps);
+        if (deadline <= block.timestamp) revert DeadlineInPast();
+        if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);
+        uint256 balanceAfter = usdc.balanceOf(address(this)) + amountMicroUsdc;
+        if (balanceAfter > maxTvlCap) revert ExceedsTvlCap(balanceAfter, maxTvlCap);
+        bool ok = usdc.transferFrom(payer, address(this), amountMicroUsdc);
+        if (!ok) revert LockTransferFailed();
+        certificates[certId] = Certificate({
+            payer: payer, payee: payee, amountMicroUsdc: amountMicroUsdc,
+            feeBps: feeBps, deadline: deadline, settled: false, voided: false
+        });
+        emit CertificateRegistered(certId, payer, payee, amountMicroUsdc, feeBps, deadline);
+        emit FundsLocked(certId, payer, amountMicroUsdc);
     }
 
     /// @notice Fund the escrow with USDC for upcoming settlements (permissionless).
