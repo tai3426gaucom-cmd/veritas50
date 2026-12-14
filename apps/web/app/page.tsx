@@ -97,7 +97,7 @@ const enDetail = (detail: any, lang: Lang) => {
 export default function Dashboard() {
   const [lang, setLang] = useState<Lang>(DEFAULT_LANG);
   const [tab, setTab] = useState<Tab>("home");
-  const [token, setToken] = useState(process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token");
+  const [token, setToken] = useState("");
   const [masterToken, setMasterToken] = useState("");
   const [flags, setFlags] = useState<{ guarantee_enabled: boolean; guarantee_label: string } | null>(null);
   const [evalAgent, setEvalAgent] = useState("");
@@ -136,8 +136,11 @@ export default function Dashboard() {
 
   useEffect(() => {
     setLang((localStorage.getItem("veritas_lang") as Lang) ?? DEFAULT_LANG);
-    setToken(localStorage.getItem("veritas_token") ?? process.env.NEXT_PUBLIC_PARENT_TOKEN ?? "dev-parent-token");
-    setMasterToken(localStorage.getItem("veritas_master_token") ?? "");
+    setToken(localStorage.getItem("veritas_token") ?? "");
+    // Master token is never persisted — session memory only. Remove any
+    // stale value written by older builds.
+    localStorage.removeItem("veritas_master_token");
+    setMasterToken("");
     setTheme((localStorage.getItem("veritas_theme") as "dark" | "light") ?? "dark");
   }, []);
 
@@ -855,7 +858,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               </span>
               <div className="muted" style={{ marginTop: 6 }}>{t("guaranteeNote")}</div>
               <div className="row">
-                <input value={masterToken} onChange={e => { setMasterToken(e.target.value); localStorage.setItem("veritas_master_token", e.target.value); }}
+                <input value={masterToken} onChange={e => setMasterToken(e.target.value)}
                   placeholder={t("masterPh")} style={{ width: 260, maxWidth: "100%" }} />
                 <button className={flags?.guarantee_enabled ? "danger" : "secondary"} onClick={toggleGuarantee}>
                   {flags?.guarantee_enabled ? t("relock") : t("unlock")}

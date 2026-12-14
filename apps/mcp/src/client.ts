@@ -3,7 +3,7 @@ import { createHmac, createHash, randomBytes } from "node:crypto";
 const API_URL = process.env.VERITAS50_API_URL ?? "http://localhost:8787";
 const AGENT_ID = process.env.VERITAS_AGENT_ID ?? "";
 const SECRET = process.env.VERITAS_HMAC_SECRET ?? "";
-const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "dev-parent-token";
+const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "";
 const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "";
 
 const sha256Hex = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -42,6 +42,7 @@ export class VeritasClient {
   }
 
   async parent<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+    if (!this.parentToken) throw new Error("VERITAS_PARENT_TOKEN not set");
     const bodyStr = body !== undefined ? JSON.stringify(body) : "";
     const res = await fetch(this.baseUrl + path, {
       method,

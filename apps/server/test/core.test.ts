@@ -41,7 +41,7 @@ async function register(name: string, parentId?: string) {
 
 before(async () => {
   db = openDb(":memory:");
-  const app = createApp(db, { now, parentToken: "dev-parent-token", lifiLive: false });
+  const app = createApp(db, { now, parentToken: "dev-parent-token", masterToken: "dev-master-token", lifiLive: false });
   await new Promise<void>((resolve) => {
     server = app.listen(0, () => resolve());
   });
@@ -309,7 +309,7 @@ test("parent policies: spending limit and whitelist_only enforced", async () => 
 
 test("standalone API usage fee: monthly free tier, then 0.001 USDC/call; payment issuance carries 0.8% fee", async () => {
   const db2 = openDb(":memory:");
-  const app2 = createApp(db2, { now, parentToken: "dev-parent-token", freeTierCalls: 3 });
+  const app2 = createApp(db2, { now, parentToken: "dev-parent-token", masterToken: "dev-master-token", freeTierCalls: 3 });
   const srv2 = app2.listen(0);
   await new Promise<void>((resolve) => srv2.once("listening", resolve));
   const base2 = `http://127.0.0.1:${(srv2.address() as any).port}`;

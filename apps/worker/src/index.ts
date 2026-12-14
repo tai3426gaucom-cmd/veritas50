@@ -24,6 +24,8 @@ export interface Env {
   /** Optional LI.FI API key (rate limits) and live-quote kill switch ("0" = off). */
   LIFI_API_KEY?: string;
   LIFI_LIVE?: string;
+  /** Explicit opt-in for /v1/master/seed-demo. Never set in production. */
+  SEED_DEMO?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -985,7 +987,8 @@ app.post("/v1/payments/:id/dispute", async (c) => {
   if (!cert) return c.json({ error: "certificate not found" }, 404);
 
   // Auth: owning agent via HMAC signature, or the parent console token.
-  const parentOk = c.req.header("x-veritas-parent-token") === (c.env.PARENT_TOKEN ?? "dev-parent-token");
+  const parentToken = c.env.PARENT_TOKEN;
+  const parentOk = !!parentToken && c.req.header("x-veritas-parent-token") === parentToken;
   let agent: AgentRow | null = null;
   if (!parentOk) {
     const a = await authenticate(c);
@@ -1947,6 +1950,8 @@ async function seedDemoIfEmpty(db: D1Database): Promise<boolean> {
 }
 
 app.post("/v1/master/seed-demo", async (c) => {
+  // Locked unless explicitly enabled — demo seeding must never run in production.
+  if (c.env.SEED_DEMO !== "1") return c.json({ error: "not found" }, 404);
   if (!requireMaster(c)) return c.json({ error: "invalid master token" }, 401);
   const seeded = await seedDemoIfEmpty(c.env.DB);
   return c.json({ ok: true, seeded });
