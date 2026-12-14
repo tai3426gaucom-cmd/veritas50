@@ -118,6 +118,34 @@ function sanitizePayload(p: Record<string, unknown>): Record<string, unknown> {
 const app = new Hono<{ Bindings: Env }>();
 app.use("*", cors());
 
+// ---------- security headers (API responses AND static-asset passthrough) ----------
+const CSP = [
+  "default-src 'self'",
+  // Next.js static export uses inline hydration scripts + inline styles.
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  // Console → API, plus Base RPC / LI.FI endpoints used by deposit flows.
+  "connect-src 'self' https://api.veritas50.dev https://veritas50-api.tai3426g.workers.dev https://mainnet.base.org https://sepolia.base.org https://li.quest https://*.li.quest",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join("; ");
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": CSP,
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+};
+app.use("*", async (c, next) => {
+  await next();
+  const res = new Response(c.res.body, c.res);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+  c.res = res;
+});
+
 // ---------- emergency stop: api_paused system flag ----------
 // When enabled, every /v1/* route returns 503 except the pause control
 // endpoint itself (so the operator can unpause). Toggled via
