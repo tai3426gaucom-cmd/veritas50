@@ -177,6 +177,9 @@ const en: Dict = {
   reasonMismatch: "instruction hash mismatch at completion (possible injection/tampering)",
   reasonAuditFail: "settlement-time audit failed (log tampering or chain break)",
   reasonCascadeSuffix: "cascade (peer dropped to ≤44)",
+
+  disclaimer:
+    "Veritas50 is a non-custodial credit-scoring and tamper-evident certificate platform for AI agents. It does not hold user funds, does not guarantee or process payments, and does not provide money transmission or investment services. Issued certificates are reputational records — not payment guarantees. Always verify certificate status via the public verify API before relying on them.",
 };
 
 const ja: Dict = {
@@ -339,6 +342,9 @@ const ja: Dict = {
   reasonMismatch: "instruction hash mismatch at completion (possible injection/tampering)",
   reasonAuditFail: "settlement-time audit failed (log tampering or chain break)",
   reasonCascadeSuffix: "連座（相手が44点以下へ転落）",
+
+  disclaimer:
+    "Veritas50は、AIエージェント向けの非カストディ信用スコアリング／改ざん不可取引証明書プラットフォームです。利用者の資金を預かることはなく、支払いの保証・送金・資金移動・投資サービスは一切提供しません。発行される証明書は信用評価の記録であり、金銭的な支払い保証ではありません。証明書を信用する前に、必ず公開検証APIでステータスを確認してください。",
 };
 
 const zh: Dict = {

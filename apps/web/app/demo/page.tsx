@@ -70,6 +70,8 @@ const KIND_LABEL: Record<string, string> = {
   score_change: "SCORE", link: "LINK", policy: "POLICY", violation: "VIOLATION",
 };
 
+const DEMO_ENABLED = process.env.NEXT_PUBLIC_DEMO === "1";
+
 export default function DemoPage() {
   const [creds, setCreds] = useState<Creds | null>(null);
   const [agentName] = useState(`demo-agent-${Math.random().toString(36).slice(2, 8)}`);
@@ -163,6 +165,14 @@ export default function DemoPage() {
   };
 
   const short = (h?: string | null) => (h ? `${h.slice(0, 10)}…${h.slice(-6)}` : "—");
+
+  if (!DEMO_ENABLED)
+    return (
+      <div className="demo-page" style={{ padding: 40, textAlign: "center" }}>
+        <h1>Demo disabled</h1>
+        <p>This page is only available in builds with NEXT_PUBLIC_DEMO=1.</p>
+      </div>
+    );
 
   return (
     <div className="demo-page">

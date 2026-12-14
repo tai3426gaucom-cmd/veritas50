@@ -29,6 +29,13 @@ export interface Env {
   /** Per-certificate max amount in micro-USDC (default 5 USDC — must match
    *  the escrow contract's maxTxAmount or settlements will revert). */
   MAX_PAYMENT_MICRO_USDC?: string;
+  /** Surface-reduction locks: advanced admin/trust-graph routes return 404
+   *  unless the matching flag is explicitly "1". */
+  FEAT_REVIEW?: string;
+  FEAT_INVESTIGATIONS?: string;
+  FEAT_ENTITIES?: string;
+  FEAT_ALLOCATIONS?: string;
+  FEAT_ADMIN?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -125,6 +132,14 @@ app.use("/v1/*", async (c, next) => {
   if (row?.enabled) return c.json({ error: "API paused by operator (emergency stop)" }, 503);
   return next();
 });
+
+// ---------- surface reduction: advanced features locked by default ----------
+// These routes remain in the codebase but return 404 unless the matching
+// FEAT_* env var is explicitly "1". Veritas50 is a non-custodial
+// credit-scoring / certificate platform — operator fund-direction and
+// trust-graph admin surfaces stay off until a later phase.
+const feat = (c: any, key: string) => (c.env as any)[`FEAT_${key}`] === "1";
+const locked = (c: any) => c.json({ error: "not found" }, 404);
 
 // ---------- audit log (hash-chained, same scheme as Node version) ----------
 
@@ -1147,6 +1162,7 @@ app.post("/v1/payments/:id/dispute", async (c) => {
 
 // ---------- operator review: manual release/reject for pending_review certs ----------
 app.post("/v1/certificates/:id/review", async (c) => {
+  if (!feat(c, "REVIEW")) return locked(c);
   const db = c.env.DB;
   if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
   const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(c.req.param("id")).first<CertRow>();
@@ -1207,6 +1223,7 @@ app.get("/v1/payments/:id", async (c) => {
 // ---------- trust graph: entities / relations / investigations / cert ledger ----------
 
 app.post("/v1/entities", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   const db = c.env.DB;
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { kind, name, meta } = await c.req.json().catch(() => ({}));
@@ -1219,6 +1236,7 @@ app.post("/v1/entities", async (c) => {
 });
 
 app.get("/v1/entities", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { results } = await c.env.DB.prepare("SELECT id, kind, name, meta, created_at FROM entities ORDER BY created_at DESC").all();
   return c.json(results);
@@ -1226,6 +1244,7 @@ app.get("/v1/entities", async (c) => {
 
 const REL_KINDS = ["created_by", "managed_by", "parent_of", "delegated_to", "traded_with"];
 app.post("/v1/relations", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   const db = c.env.DB;
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { src_id, dst_id, kind, evidence_ref, valid_to } = await c.req.json().catch(() => ({}));
@@ -1239,6 +1258,7 @@ app.post("/v1/relations", async (c) => {
 });
 
 app.get("/v1/agents/:id/relations", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { results } = await c.env.DB.prepare(
     "SELECT * FROM agent_relations WHERE src_id = ? OR dst_id = ? ORDER BY created_at DESC"
@@ -1247,6 +1267,7 @@ app.get("/v1/agents/:id/relations", async (c) => {
 });
 
 app.post("/v1/investigations", async (c) => {
+  if (!feat(c, "INVESTIGATIONS")) return locked(c);
   const db = c.env.DB;
   if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
   const { subject_type, subject_id, stage, reason, evidence } = await c.req.json().catch(() => ({}));
@@ -1338,6 +1359,7 @@ app.post("/v1/investigations", async (c) => {
 });
 
 app.get("/v1/investigations", async (c) => {
+  if (!feat(c, "INVESTIGATIONS")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { results } = await c.env.DB.prepare("SELECT * FROM investigations ORDER BY created_at DESC LIMIT 200").all();
   return c.json(results);
@@ -1345,6 +1367,7 @@ app.get("/v1/investigations", async (c) => {
 
 // entity (developer/operator) reputation — separate from agent scores
 app.get("/v1/entities/:id/score", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const ent = await c.env.DB.prepare("SELECT * FROM entities WHERE id = ?").bind(c.req.param("id")).first<any>();
   if (!ent) return c.json({ error: "entity not found" }, 404);
@@ -1356,6 +1379,7 @@ app.get("/v1/entities/:id/score", async (c) => {
 
 // dispute / re-review for entity evaluations
 app.post("/v1/entities/:id/dispute", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { reason } = await c.req.json().catch(() => ({}));
   const t = nowSec();
@@ -1380,6 +1404,7 @@ const certAvailable = async (db: D1Database, certId: string): Promise<{ cert: Ce
 };
 
 app.post("/v1/certificates/:id/allocate", async (c) => {
+  if (!feat(c, "ALLOCATIONS")) return locked(c);
   const db = c.env.DB;
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { amount_micro_usdc, to_ref, alloc_key, from_agent, expires_at } = await c.req.json().catch(() => ({}));
@@ -1407,6 +1432,7 @@ app.post("/v1/certificates/:id/allocate", async (c) => {
 
 // ---- risk network signal aggregation (read-only, never auto-penalizes) ----
 app.get("/v1/agents/:id/risk", async (c) => {
+  if (!feat(c, "ENTITIES")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const db = c.env.DB;
   const id = c.req.param("id");
@@ -1436,6 +1462,7 @@ app.get("/v1/agents/:id/risk", async (c) => {
 
 // void an allocation (value returns to the cert's allocatable pool)
 app.post("/v1/certificates/:id/allocations/:allocId/void", async (c) => {
+  if (!feat(c, "ALLOCATIONS")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const { reason } = await c.req.json().catch(() => ({}));
   const t = nowSec();
@@ -1450,6 +1477,7 @@ app.post("/v1/certificates/:id/allocations/:allocId/void", async (c) => {
 
 // bulk void all active allocations on a cert (rejected/disputed certs)
 app.post("/v1/certificates/:id/reject-allocations", async (c) => {
+  if (!feat(c, "ALLOCATIONS")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const t = nowSec();
   const r = await c.env.DB.prepare("UPDATE cert_allocations SET voided_at = ? WHERE cert_id = ? AND voided_at IS NULL")
@@ -1460,6 +1488,7 @@ app.post("/v1/certificates/:id/reject-allocations", async (c) => {
 });
 
 app.get("/v1/certificates/:id/balance", async (c) => {
+  if (!feat(c, "ALLOCATIONS")) return locked(c);
   if (!requireParent(c)) return c.json({ error: "unauthorized" }, 401);
   const v = await certAvailable(c.env.DB, c.req.param("id"));
   if (!("cert" in v)) return c.json({ error: v.error }, 404);
@@ -1476,12 +1505,13 @@ app.post("/v1/deposits/quote", async (c) => {
   const { source_chain, amount_micro_usdc } = await c.req.json().catch(() => ({}));
   if (c.env.LIFI_LIVE !== "0") {
     const live = await quoteDepositLive(source_chain, amount_micro_usdc, c.env.LIFI_API_KEY);
-    if (live && !("error" in live)) return c.json({ ...live, fee_source: "lifi" });
+    if (live && !("error" in live)) return c.json({ ...live, fee_source: "lifi", settlement_chain: "base" });
     if (live && "error" in live) return c.json(live, 422);
   }
   const q = quoteDeposit(source_chain, amount_micro_usdc);
   if ("error" in q) return c.json(q, 422);
-  return c.json({ ...q, fee_source: "estimate" });
+  // LI.FI は入口（入金）のみ。核の精算は常に Base USDC。
+  return c.json({ ...q, fee_source: "estimate", settlement_chain: "base" });
 });
 
 // ---------- settlement queue ----------
@@ -1744,6 +1774,7 @@ app.get("/v1/parent/certificates", async (c) => {
 
 // ---------- post-settlement fraud: blacklist cascade ----------
 app.post("/v1/admin/blacklist", async (c) => {
+  if (!feat(c, "ADMIN")) return locked(c);
   if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
   const db = c.env.DB;
   const { address, related_addresses, reason, agent_id, cert_id } = await c.req.json().catch(() => ({}));
@@ -1794,6 +1825,7 @@ app.post("/v1/admin/blacklist", async (c) => {
 
 // record a post-settlement on-chain fund movement into the evidence trail
 app.post("/v1/admin/fund-movements", async (c) => {
+  if (!feat(c, "ADMIN")) return locked(c);
   if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
   const db = c.env.DB;
   const { cert_id, trace_id, tx_hash, from, to, amount_micro_usdc } = await c.req.json().catch(() => ({}));

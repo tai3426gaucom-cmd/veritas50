@@ -8,8 +8,11 @@
   },
   "scripts": {
     "dev": "tsx src/index.ts",
+    "private": "tsx src/private.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js"
+    "test": "node --test test/tools.test.mjs",
+    "start": "node dist/index.js",
+    "start:private": "node dist/private.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.0",

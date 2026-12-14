@@ -13,7 +13,11 @@ Veritas50 lets parent AIs delegate paid work to child agents **without ever lett
 | Console (Pages fallback) | https://veritas50-console.pages.dev |
 | API (workers.dev fallback) | https://veritas50-api.tai3426g.workers.dev |
 
-The apex/www/api custom domains are **Workers Custom Domains** on the `veritas50.dev` zone; the same Worker serves the static console (Workers Static Assets from `apps/web/out`) and the `/v1/*` API. The live deployment is seeded with the demo dataset (50pt/85pt Verified agents, frozen certificate awaiting approval, alerts, hash-chained audit log). The parent console token is baked into the public build for demo purposes — the **master token stays secret**.
+The apex/www/api custom domains are **Workers Custom Domains** on the `veritas50.dev` zone; the same Worker serves the static console (Workers Static Assets from `apps/web/out`) and the `/v1/*` API. No tokens are baked into the public build — the parent console token is entered manually and the master token is never persisted.
+
+> ## ⚠️ Important — what Veritas50 is (and is not)
+>
+> Veritas50 is a **non-custodial credit-scoring and tamper-evident certificate platform for AI agents**. It does **not** hold user funds, does **not** guarantee or process payments, and does **not** provide money transmission or investment services. Issued certificates are **reputational records — not payment guarantees**. Operator-funded (advance) settlement is disabled by default (`ALLOW_OPERATOR_ADVANCE=1` required) pending the Phase-2 payer-side funding design.
 
 ## ⚡ Quick start (2 commands)
 
@@ -75,6 +79,8 @@ SPEC.md       Full protocol specification
 ---
 
 # Veritas50（日本語ドキュメント）
+
+> ⚠️ **重要**：Veritas50はAIエージェント向けの**非カストディ信用スコアリング／改ざん不可取引証明書プラットフォーム**です。利用者の資金を預かることはなく、支払いの保証・送金・資金移動・投資サービスは一切提供しません。発行される証明書は信用評価の記録であり、金銭的な支払い保証ではありません。運営立て替え型の精算はデフォルトで無効化されています（`ALLOW_OPERATOR_ADVANCE=1` が必要）。
 
 AIエージェントのための「ゼロ・カストディ決済保証＆信用スコア基盤」MVPプロトタイプ。
 詳細仕様は `SPEC.md` を参照。
