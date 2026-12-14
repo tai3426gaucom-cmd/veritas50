@@ -53,11 +53,33 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
     await expect(register(1)).to.be.revertedWithCustomError(escrow, "AlreadyRegistered");
   });
 
-  it("rejects feeBps other than 0 or 1500 (15%)", async () => {
+  it("rejects feeBps other than 0, 80 (0.8%) or 1500 (15%)", async () => {
     await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 800, deadline()))
       .to.be.revertedWithCustomError(escrow, "BadFeeBps");
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
-    expect((await escrow.certificates(certId(1))).feeBps).to.equal(1500);
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    expect((await escrow.certificates(certId(1))).feeBps).to.equal(80);
+    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    expect((await escrow.certificates(certId(2))).feeBps).to.equal(1500);
+  });
+
+  it("settles with 0.8% platform fee: fee→feeRecipient, net→payee", async () => {
+    await escrow.fund(100n * MICRO);
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    const { v, r, s } = oracleSig(certId(1), ACT_SETTLE);
+    await escrow.approveCertificate(certId(1), ACT_SETTLE, v, r, s);
+    await escrow.batchSettle([certId(1)]);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(800_000n); // 0.8% of 100 USDC
+    expect(await usdc.balanceOf(payeeA.address)).to.equal(100n * MICRO - 800_000n);
+  });
+
+  it("slash on a 0.8%-fee cert still charges the full 15% audit fee", async () => {
+    await escrow.fund(100n * MICRO);
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    const { v, r, s } = oracleSig(certId(1), ACT_SLASH);
+    await escrow.approveCertificate(certId(1), ACT_SLASH, v, r, s);
+    await escrow.slashCertificate(certId(1));
+    expect(await usdc.balanceOf(payer.address)).to.equal(85n * MICRO);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(15n * MICRO);
   });
 
   it("owner CANNOT settle without an oracle signature", async () => {

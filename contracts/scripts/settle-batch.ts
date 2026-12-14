@@ -48,13 +48,17 @@ import { ethers } from "hardhat";
  */
 
 const API_URL = process.env.VERITAS50_API_URL ?? "http://localhost:8787";
-const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "dev-parent-token";
-const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "dev-master-token";
+// Fail closed — no dev-token defaults in settlement paths.
+const PARENT_TOKEN = process.env.VERITAS_PARENT_TOKEN ?? "";
+const MASTER_TOKEN = process.env.VERITAS_MASTER_TOKEN ?? "";
 const ESCROW_ADDRESS = process.env.ESCROW_ADDRESS ?? "";
 const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE ?? 20));
 const CERT_IDS = (process.env.CERT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const SPECIAL_FEE_BPS = 1500;
 const STRICT_AUDIT_FEE_BPS = Number(process.env.STRICT_AUDIT_FEE_BPS ?? 0);
+// Standard platform fee committed on-chain at registration: 80bps = 0.8%.
+// Requires a contract build that allows feeBps=80 (post-fee-upgrade deploy).
+const PLATFORM_FEE_BPS = Number(process.env.PLATFORM_FEE_BPS ?? 80);
 const CERT_DEADLINE_SEC = Number(process.env.CERT_DEADLINE_SEC ?? 30 * 86400);
 const DRY_RUN = process.env.DRY_RUN === "1";
 
@@ -114,8 +118,12 @@ async function main() {
   if (!ESCROW_ADDRESS) throw new Error("ESCROW_ADDRESS env var is required");
   const oracleKey = process.env.ORACLE_PRIVATE_KEY;
   if (!oracleKey) throw new Error("ORACLE_PRIVATE_KEY env var is required (v2 oracle-gated settlement)");
-  if (STRICT_AUDIT_FEE_BPS !== 0 && STRICT_AUDIT_FEE_BPS !== SPECIAL_FEE_BPS)
-    throw new Error(`STRICT_AUDIT_FEE_BPS must be 0 or ${SPECIAL_FEE_BPS} (contract v2 allows only committed 0/15% fees)`);
+  if (!PARENT_TOKEN || !MASTER_TOKEN)
+    throw new Error("VERITAS_PARENT_TOKEN and VERITAS_MASTER_TOKEN env vars are required");
+  for (const [name, v] of [["STRICT_AUDIT_FEE_BPS", STRICT_AUDIT_FEE_BPS], ["PLATFORM_FEE_BPS", PLATFORM_FEE_BPS]] as const) {
+    if (![0, 80, SPECIAL_FEE_BPS].includes(v))
+      throw new Error(`${name} must be 0, 80 (0.8% platform) or ${SPECIAL_FEE_BPS} (15% audit)`);
+  }
 
   const [deployer] = await ethers.getSigners();
   const oracle = new ethers.Wallet(oracleKey);
@@ -159,7 +167,7 @@ async function main() {
     payable.push({
       cert, certId, payee,
       amount: BigInt(cert.amount_micro_usdc),
-      feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : 0,
+      feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : PLATFORM_FEE_BPS,
       registered: onchain.payee !== ethers.ZeroAddress,
     });
   }
