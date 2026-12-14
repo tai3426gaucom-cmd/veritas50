@@ -26,6 +26,9 @@ export interface Env {
   LIFI_LIVE?: string;
   /** Explicit opt-in for /v1/master/seed-demo. Never set in production. */
   SEED_DEMO?: string;
+  /** Per-certificate max amount in micro-USDC (default 5 USDC — must match
+   *  the escrow contract's maxTxAmount or settlements will revert). */
+  MAX_PAYMENT_MICRO_USDC?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -108,6 +111,20 @@ function sanitizePayload(p: Record<string, unknown>): Record<string, unknown> {
 
 const app = new Hono<{ Bindings: Env }>();
 app.use("*", cors());
+
+// ---------- emergency stop: api_paused system flag ----------
+// When enabled, every /v1/* route returns 503 except the pause control
+// endpoint itself (so the operator can unpause). Toggled via
+// POST /v1/admin/pause (master token) — the same system_flags mechanism
+// used for guarantee_enabled.
+const PAUSE_FLAG = "api_paused";
+app.use("/v1/*", async (c, next) => {
+  if (c.req.path === "/v1/admin/pause") return next();
+  const row = await c.env.DB.prepare("SELECT enabled FROM system_flags WHERE key = ?")
+    .bind(PAUSE_FLAG).first<{ enabled: number }>();
+  if (row?.enabled) return c.json({ error: "API paused by operator (emergency stop)" }, 503);
+  return next();
+});
 
 // ---------- audit log (hash-chained, same scheme as Node version) ----------
 
@@ -653,6 +670,11 @@ app.post("/v1/payments/request", async (c) => {
   const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
+  // Per-certificate cap must stay <= the escrow contract's maxTxAmount —
+  // a larger cert would be unpayable on-chain at settlement.
+  const maxPayment = Number(c.env.MAX_PAYMENT_MICRO_USDC ?? 5_000_000);
+  if (amount_micro_usdc > maxPayment)
+    return c.json({ error: `amount exceeds per-certificate limit (${maxPayment / 1e6} USDC)` }, 403);
   if (!["light", "medium", "heavy"].includes(job_type))
     return c.json({ error: "job_type must be light|medium|heavy" }, 400);
   if (!payee || typeof payee !== "string")
@@ -1691,6 +1713,27 @@ app.post("/v1/admin/feature-flags", async (c) => {
   ).bind(key, enabled ? 1 : 0, nowSec()).run();
   await appendLog(c.env.DB, { agentId: "system", kind: "feature_flag", payload: { key, enabled } });
   return c.json({ ok: true, guarantee_enabled: enabled });
+});
+
+// ---------- emergency stop ----------
+app.post("/v1/admin/pause", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const { paused } = await c.req.json().catch(() => ({}));
+  if (typeof paused !== "boolean") return c.json({ error: "paused (boolean) required" }, 400);
+  await c.env.DB.prepare(
+    "INSERT INTO system_flags (key, enabled, updated_at) VALUES (?, ?, ?) " +
+    "ON CONFLICT(key) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at"
+  ).bind(PAUSE_FLAG, paused ? 1 : 0, nowSec()).run();
+  await appendLog(c.env.DB, { agentId: "system", kind: "feature_flag",
+    payload: { key: PAUSE_FLAG, enabled: paused } });
+  return c.json({ ok: true, api_paused: paused });
+});
+
+app.get("/v1/admin/pause", async (c) => {
+  if (!requireMaster(c)) return c.json({ error: "unauthorized" }, 401);
+  const row = await c.env.DB.prepare("SELECT enabled FROM system_flags WHERE key = ?")
+    .bind(PAUSE_FLAG).first<{ enabled: number }>();
+  return c.json({ api_paused: !!row?.enabled });
 });
 
 app.get("/v1/parent/certificates", async (c) => {
