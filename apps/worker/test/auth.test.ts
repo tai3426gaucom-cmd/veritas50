@@ -53,6 +53,13 @@ const envPaused = {
   PARENT_TOKEN: "real-parent-secret",
   MASTER_TOKEN: "real-master-secret",
 } as any;
+const envFeatAll = {
+  DB: makeDb(),
+  PARENT_TOKEN: "real-parent-secret",
+  MASTER_TOKEN: "real-master-secret",
+  FEAT_REVIEW: "1", FEAT_INVESTIGATIONS: "1", FEAT_ENTITIES: "1",
+  FEAT_ALLOCATIONS: "1", FEAT_ADMIN: "1",
+} as any;
 
 const req = (path: string, init: RequestInit = {}, env: any = envTokens) =>
   worker.fetch(new Request(`http://test${path}`, init), env, {} as any);
@@ -171,6 +178,34 @@ test("api_paused: all /v1/* return 503, pause endpoint stays reachable", async (
   assert.equal(status.status, 200);
   const json = await status.json() as any;
   assert.equal(json.api_paused, true);
+});
+
+// ---------- surface reduction: advanced features locked by default ----------
+
+test("locked features return 404 without FEAT_* flags (review/investigations/entities/allocations/admin)", async () => {
+  const cases: Array<[string, RequestInit]> = [
+    ["/v1/certificates/cert_auth_test/review", post("/v1/certificates/cert_auth_test/review", { action: "release" }, { "x-veritas-master-token": "real-master-secret" })],
+    ["/v1/investigations", post("/v1/investigations", { subject_type: "agent", subject_id: "x", stage: "warning" }, { "x-veritas-master-token": "real-master-secret" })],
+    ["/v1/entities", post("/v1/entities", { kind: "developer", name: "x" }, { "x-veritas-parent-token": "real-parent-secret" })],
+    ["/v1/certificates/cert_auth_test/allocate", post("/v1/certificates/cert_auth_test/allocate", { amount_micro_usdc: 1, to_ref: "x", alloc_key: "k" }, { "x-veritas-parent-token": "real-parent-secret" })],
+    ["/v1/admin/blacklist", post("/v1/admin/blacklist", { addresses: ["0x1"] }, { "x-veritas-master-token": "real-master-secret" })],
+    ["/v1/admin/fund-movements", post("/v1/admin/fund-movements", {}, { "x-veritas-master-token": "real-master-secret" })],
+  ];
+  for (const [path, init] of cases) {
+    const res = await req(path, init, envTokens);
+    assert.equal(res.status, 404, `${path} should be locked (404), got ${res.status}`);
+  }
+});
+
+test("locked features reachable when FEAT_* flags enabled", async () => {
+  // review reaches the handler → cert exists but status isn't pending_review → 409
+  const rev = await req("/v1/certificates/cert_auth_test/review",
+    post("/v1/certificates/cert_auth_test/review", { action: "release" }, { "x-veritas-master-token": "real-master-secret" }), envFeatAll);
+  assert.equal(rev.status, 409);
+  // investigations POST reaches handler → stub DB accepts insert → 200/201
+  const inv = await req("/v1/investigations",
+    post("/v1/investigations", { subject_type: "agent", subject_id: "agt_x", stage: "warning" }, { "x-veritas-master-token": "real-master-secret" }), envFeatAll);
+  assert.ok([200, 201].includes(inv.status), `investigations should reach handler, got ${inv.status}`);
 });
 
 // ---------- core flow smoke (issue → complete → score → verify) ----------

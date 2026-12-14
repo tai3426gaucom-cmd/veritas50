@@ -36,3 +36,14 @@ binding = "AI"
 # Daily maintenance: SLA sweep, settlement audit, ephemeral-table purge
 [triggers]
 crons = ["17 3 * * *"]
+
+# ---- Phase 1 surface lockdown ----
+# Advanced features are OFF unless the matching FEAT_* var is "1".
+# Secrets (wrangler secret put): PARENT_TOKEN, MASTER_TOKEN, ALERT_WEBHOOK_URL(optional)
+# To re-enable a feature later, uncomment and redeploy:
+# [vars]
+# FEAT_REVIEW = "1"          # /v1/certificates/:id/review (master manual release/reject)
+# FEAT_INVESTIGATIONS = "1"  # /v1/investigations*, /v1/entities/:id/dispute
+# FEAT_ENTITIES = "1"        # /v1/entities*, /v1/relations*, agent relations
+# FEAT_ALLOCATIONS = "1"     # /v1/certificates/:id/allocate, allocations void/balance
+# FEAT_ADMIN = "1"           # /v1/admin/blacklist, /v1/admin/fund-movements

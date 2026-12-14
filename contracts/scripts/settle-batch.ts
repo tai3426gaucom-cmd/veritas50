@@ -40,7 +40,13 @@ import { ethers } from "hardhat";
  *   STRICT_AUDIT_FEE_BPS    0 or 1500 (15%) — applied to strict_audit certs
  *   CERT_DEADLINE_SEC       on-chain auto-void deadline offset (default 30d)
  *   CERT_IDS                comma-separated ids to settle only those
- *   DRY_RUN=1               print the plan without sending transactions
+ *   DRY_RUN=1               process.env.ALLOW_OPERATOR_ADVANCE=1 必須（C案: 運営立て替えはデフォルト無効）
+ *   ALLOW_OPERATOR_ADVANCE=1  opt-in to operator-prefunded settlement
+ *
+ * C案（非カストディ信用格付け）では、運営がUSDCを立て替えて顧客支払いを
+ * 代行するフローは法務リスク（与信・資金移動業該当の可能性）のため無効。
+ * このフラグが無い限り chain-queue の取得・オンチェーン登録・fund・
+ * settle を一切実行しない。Phase-2でpayer-side fundingを実装した後に解放。
  *
  * Usage:
  *   ESCROW_ADDRESS=0x... PRIVATE_KEY=0x... ORACLE_PRIVATE_KEY=0x... \
@@ -61,6 +67,11 @@ const STRICT_AUDIT_FEE_BPS = Number(process.env.STRICT_AUDIT_FEE_BPS ?? 0);
 const PLATFORM_FEE_BPS = Number(process.env.PLATFORM_FEE_BPS ?? 80);
 const CERT_DEADLINE_SEC = Number(process.env.CERT_DEADLINE_SEC ?? 30 * 86400);
 const DRY_RUN = process.env.DRY_RUN === "1";
+// Operator-advance settlement is LOCKED by default: paying customer
+// certificates out of the operator's own escrow float is a credit/
+// money-transmission risk. Only runs when explicitly re-enabled for a
+// future phase (e.g. after payer-side funding is implemented on-chain).
+const ALLOW_OPERATOR_ADVANCE = process.env.ALLOW_OPERATOR_ADVANCE === "1";
 
 const USDC_BY_CHAIN: Record<number, string> = {
   84532: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", // Base Sepolia
@@ -116,6 +127,11 @@ function resolvePayee(cert: ChainQueueCert): string | null {
 
 async function main() {
   if (!ESCROW_ADDRESS) throw new Error("ESCROW_ADDRESS env var is required");
+  if (!ALLOW_OPERATOR_ADVANCE && !DRY_RUN)
+    throw new Error(
+      "Operator-funded settlement is disabled (credit/money-transmission risk). " +
+      "Set ALLOW_OPERATOR_ADVANCE=1 to re-enable, or run with DRY_RUN=1 to plan only."
+    );
   const oracleKey = process.env.ORACLE_PRIVATE_KEY;
   if (!oracleKey) throw new Error("ORACLE_PRIVATE_KEY env var is required (v2 oracle-gated settlement)");
   if (!PARENT_TOKEN || !MASTER_TOKEN)

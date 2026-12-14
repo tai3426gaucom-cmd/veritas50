@@ -2,6 +2,7 @@
   "name": "@veritas50/server",
   "version": "0.1.0",
   "private": true,
+  "description": "FROZEN local-demo only — the canonical implementation is apps/worker (Cloudflare Workers). Do NOT implement spec changes here.",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",

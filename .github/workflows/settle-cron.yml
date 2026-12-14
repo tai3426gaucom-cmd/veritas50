@@ -19,8 +19,11 @@ name: settlement-cron
 #   SETTLE_NETWORK        baseSepolia (default) | base
 
 on:
-  schedule:
-    - cron: "23 */6 * * *"
+  # Automated settlement is DISABLED: operator-funded (advance) settlement
+  # is a credit/money-transmission risk and is locked pending the Phase-2
+  # payer-side funding design. Manual dry-run only via workflow_dispatch.
+  # schedule:
+  #   - cron: "23 */6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

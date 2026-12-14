@@ -540,6 +540,10 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 • {t("feeApi")}
               </div>
             </div>
+
+            <div className="card" style={{ borderColor: "rgba(148,163,184,0.25)" }}>
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.7 }}>{t("disclaimer")}</div>
+            </div>
           </>
         )}
 
@@ -874,6 +878,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 • {t("linkOwnerNote")}<br />
                 • {t("feeApi")}
               </div>
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.7, marginTop: 10 }}>{t("disclaimer")}</div>
             </div>
           </>
         )}
