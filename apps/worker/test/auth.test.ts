@@ -208,6 +208,23 @@ test("locked features reachable when FEAT_* flags enabled", async () => {
   assert.ok([200, 201].includes(inv.status), `investigations should reach handler, got ${inv.status}`);
 });
 
+// ---------- security headers ----------
+
+test("security headers present on API and asset-fallback responses", async () => {
+  const api = await req("/health", {}, envTokens);
+  assert.equal(api.headers.get("x-frame-options"), "DENY");
+  assert.equal(api.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(api.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(api.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()");
+  const csp = api.headers.get("content-security-policy") ?? "";
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  // asset passthrough path (non-/v1 route) also carries the headers
+  const asset = await req("/", {}, envTokens);
+  assert.equal(asset.headers.get("x-frame-options"), "DENY");
+  assert.ok(asset.headers.get("content-security-policy"));
+});
+
 // ---------- core flow smoke (issue → complete → score → verify) ----------
 
 test("core flow: register-independent request → complete → score → verify", async () => {
