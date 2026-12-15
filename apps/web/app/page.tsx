@@ -921,6 +921,11 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
             </div>
           </>
         )}
+        <footer style={{ borderTop: "1px solid rgba(148,163,184,0.15)", marginTop: 32, padding: "20px 4px 8px", display: "flex", gap: 18, justifyContent: "center", fontSize: 13 }}>
+          <a href="/terms" style={{ color: "#94a3b8", textDecoration: "none" }}>{t("footerTerms")}</a>
+          <span style={{ color: "#475569" }}>·</span>
+          <a href="/privacy" style={{ color: "#94a3b8", textDecoration: "none" }}>{t("footerPrivacy")}</a>
+        </footer>
       </main>
 
       <nav className="tabbar">{TABS.map(navBtn)}</nav>
@@ -1013,11 +1018,6 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
           </div>
         </div>
       )}
-      <footer style={{ borderTop: "1px solid rgba(148,163,184,0.15)", marginTop: 32, padding: "20px 4px 8px", display: "flex", gap: 18, justifyContent: "center", fontSize: 13 }}>
-        <a href="/terms" style={{ color: "#94a3b8", textDecoration: "none" }}>{t("footerTerms")}</a>
-        <span style={{ color: "#475569" }}>·</span>
-        <a href="/privacy" style={{ color: "#94a3b8", textDecoration: "none" }}>{t("footerPrivacy")}</a>
-      </footer>
     </div>
   );
 }
