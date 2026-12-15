@@ -37,6 +37,8 @@ server.tool(
     memo: z.string().optional(),
     parent_instruction_hash: z.string().optional().describe("Hash of the parent instruction authorizing this payment"),
     request_key: z.string().optional().describe("Idempotency key — retrying with the same key returns the original certificate, never duplicates"),
+    payer_address: z.string().optional().describe("Payer's Base wallet (0x…) — REQUIRED when the API runs in on-chain escrow mode (ONCHAIN_ESCROW=1); funds are locked on-chain at issuance"),
+    state_guard: z.boolean().optional().describe("Opt into State Guard (+0.4% fee): clean savepoints are recorded and contamination triggers automatic session rollback"),
   },
   async (args) => json(await client.signed("POST", "/v1/payments/request", args))
 );
@@ -76,6 +78,20 @@ server.tool(
   "Get your own full score, tier and violation count.",
   {},
   async () => json(await client.signed("GET", "/v1/agents/me"))
+);
+
+server.tool(
+  "veritas_state_guard",
+  "State Guard status: clean savepoints recorded after each successful transaction, last automatic rollback, and whether credentials were rotated. Use after any contamination alert.",
+  {},
+  async () => json(await client.signed("GET", "/v1/agents/me/state-guard"))
+);
+
+server.tool(
+  "veritas_state_guard_rollback",
+  "Manually trigger a State Guard rollback: revokes current credentials and restores the latest clean savepoint. Returns the NEW hmac_secret once — store it securely, old credentials stop working immediately.",
+  {},
+  async () => json(await client.signed("POST", "/v1/agents/me/state-guard/rollback", {}))
 );
 
 server.tool(

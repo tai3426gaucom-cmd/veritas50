@@ -11,6 +11,7 @@
 //    excess is aggregated and billed at batch settlement.
 
 export const PAYMENT_FEE_BPS = 80;             // 0.8%
+export const STATE_GUARD_FEE_BPS = 40;         // +0.4% optional State Guard → 120bps total
 export const MICRO_USAGE_FEE_MICRO_USDC = 1000; // 0.001 USDC per call
 export const FREE_TIER_MONTHLY_CALLS = 1000;
 
@@ -128,6 +129,103 @@ export async function quoteDepositLive(
     };
   } catch (e) {
     console.log("lifi quote error:", String(e));
+    return null;
+  }
+}
+
+// ---------- non-custodial LI.FI execution (LIFI_EXECUTION=1) ----------
+// The payer's OWN wallet signs and broadcasts the transactionRequest returned
+// by LI.FI — funds go from the payer's source-chain wallet directly to the
+// payer's Base wallet (toAddress = payer). The operator never touches funds.
+
+export interface DepositTxRequest {
+  transactionRequest: {
+    to: string; data: string; value: string; chainId: number;
+    gasLimit?: string; gasPrice?: string;
+  };
+  estimate: { toAmount: string; executionDuration?: number; [k: string]: unknown };
+  tool?: string;
+  id?: string;
+}
+
+/** Build a real LI.FI quote with the payer's actual addresses and return the
+ *  transactionRequest the payer's wallet must sign. Non-custodial: toAddress
+ *  is the payer's own Base wallet. */
+export async function buildDepositTx(
+  sourceChain: string,
+  amountMicroUsdc: number,
+  payerAddress: string,
+  apiKey?: string
+): Promise<DepositTxRequest | { error: string } | null> {
+  const chain = (sourceChain ?? "").toLowerCase();
+  const cfg = LIFI_CHAINS[chain];
+  if (!cfg || chain === "base") return null; // same-chain: approve USDC directly
+  if (!Number.isInteger(amountMicroUsdc) || amountMicroUsdc <= 0) return null;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(payerAddress)) return { error: "payer_address must be a 0x EVM address" };
+  try {
+    const url = new URL(`${LIFI_API}/quote`);
+    url.search = new URLSearchParams({
+      fromChain: String(cfg.chainId),
+      toChain: String(BASE_CHAIN_ID),
+      fromToken: cfg.usdc,
+      toToken: BASE_USDC,
+      fromAmount: String(amountMicroUsdc),
+      fromAddress: payerAddress,
+      toAddress: payerAddress, // non-custodial: lands in the payer's own wallet
+    }).toString();
+    const res = await fetch(url, {
+      headers: {
+        accept: "application/json",
+        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
+        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return { error: `lifi quote http ${res.status}` };
+    const j: any = await res.json();
+    const tr = j?.transactionRequest;
+    if (!tr?.to || !tr?.data) return { error: "lifi returned no transactionRequest" };
+    return {
+      transactionRequest: {
+        to: tr.to, data: tr.data, value: String(tr.value ?? "0"),
+        chainId: Number(tr.chainId ?? cfg.chainId),
+        gasLimit: tr.gasLimit, gasPrice: tr.gasPrice,
+      },
+      estimate: j?.estimate ?? {},
+      tool: j?.tool, id: j?.id,
+    };
+  } catch (e) {
+    console.log("lifi tx build error:", String(e));
+    return null;
+  }
+}
+
+export interface LifiStatus {
+  status?: string;       // NOT_FOUND | INVALID | PENDING | DONE | FAILED
+  substatus?: string;
+  receiving?: { txHash?: string; amount?: string; chainId?: number };
+  sending?: { txHash?: string; chainId?: number };
+}
+
+/** Poll LI.FI for a bridge transaction's status. */
+export async function getLifiStatus(
+  txHash: string, apiKey?: string
+): Promise<LifiStatus | { error: string } | null> {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) return { error: "tx_hash must be 0x + 64 hex" };
+  try {
+    const url = `${LIFI_API}/status?txHash=${txHash}`;
+    const res = await fetch(url, {
+      headers: {
+        accept: "application/json",
+        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
+        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { error: `lifi status http ${res.status}` };
+    return (await res.json()) as LifiStatus;
+  } catch (e) {
+    console.log("lifi status error:", String(e));
     return null;
   }
 }

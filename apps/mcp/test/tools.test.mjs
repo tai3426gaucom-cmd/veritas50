@@ -19,6 +19,8 @@ const PUBLIC_TOOLS = [
   "veritas_dispute_payment",
   "veritas_get_certificate",
   "veritas_my_score",
+  "veritas_state_guard",
+  "veritas_state_guard_rollback",
   "veritas_verify_certificate",
 ];
 const PRIVATE_ONLY = [
@@ -30,7 +32,7 @@ const PRIVATE_ONLY = [
   "veritas_link_parent", "veritas_public_score",
 ];
 
-test("public index.ts registers exactly the 7 public tools", () => {
+test("public index.ts registers exactly the 9 public tools", () => {
   const registered = [...indexSrc.matchAll(/server\.tool\(\s*"([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(registered.sort(), [...PUBLIC_TOOLS].sort());
 });
