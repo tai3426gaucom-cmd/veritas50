@@ -47,3 +47,12 @@ crons = ["17 3 * * *"]
 # FEAT_ENTITIES = "1"        # /v1/entities*, /v1/relations*, agent relations
 # FEAT_ALLOCATIONS = "1"     # /v1/certificates/:id/allocate, allocations void/balance
 # FEAT_ADMIN = "1"           # /v1/admin/blacklist, /v1/admin/fund-movements
+
+# ---- v3 real escrow (Base Sepolia testnet only until legal review) ----
+# Set via `wrangler secret put` or uncomment under [vars] for non-secret config.
+# ONCHAIN_ESCROW = "1"       # payments/request requires payer_address; certs go
+#                            # awaiting_lock → POST /v1/payments/:id/lock verifies
+#                            # the payer's lockCertificate() tx on-chain.
+# ESCROW_ADDRESS             # v3 VeritasEscrow address (secret or var)
+# USDC_ADDRESS               # Base Sepolia USDC (secret or var)
+# BASE_RPC_URL               # optional; defaults to https://sepolia.base.org

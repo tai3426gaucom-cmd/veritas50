@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { certIdBytes32, readChainCert, txSucceeded, verifyOnchainLock } from "./onchain";
 import {
   sha256Hex, hmacHex, randomSecret, newId, verifySignature,
 } from "./crypto";
@@ -35,6 +36,12 @@ export interface Env {
   FEAT_ENTITIES?: string;
   FEAT_ALLOCATIONS?: string;
   FEAT_ADMIN?: string;
+  /** v3 real escrow: when "1", payment requests require payer_address and
+   *  stay 'awaiting_lock' until the on-chain lockCertificate tx is verified. */
+  ONCHAIN_ESCROW?: string;
+  ESCROW_ADDRESS?: string;
+  USDC_ADDRESS?: string;
+  BASE_RPC_URL?: string;
   ASSETS?: Fetcher;
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
 }
@@ -57,6 +64,10 @@ interface CertRow {
   chain_tx_hash?: string | null;
   settle_after?: number | null;
   request_key?: string | null;
+  payer_address?: string | null;
+  payee_address?: string | null;
+  onchain_lock_tx?: string | null;
+  onchain_locked_at?: number | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -347,6 +358,11 @@ async function sweepExpired(db: D1Database, webhookUrl?: string) {
 // a disputed certificate within 24h, it is rejected and its allocations are
 // cascade-voided — funds can never be held hostage by an undecided review.
 const PENDING_REVIEW_TTL_SEC = 24 * 3600;
+// On-chain escrow (v3): payer locks USDC via lockCertificate() within this
+// window after requesting a certificate; the contract deadline is 30 days.
+const LOCK_DEADLINE_SEC = 30 * 24 * 3600;
+const LOCK_CHAIN_ID = 84532; // Base Sepolia (testnet) — mainnet requires legal review
+const PLATFORM_FEE_BPS = PAYMENT_FEE_BPS; // 80 bps — matches contract feeBps enum
 
 async function runAudit(db: D1Database, webhookUrl?: string) {
   await sweepExpired(db, webhookUrl);
@@ -709,7 +725,7 @@ app.post("/v1/payments/request", async (c) => {
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
   await sweepExpired(db, c.env.ALERT_WEBHOOK_URL); // lazy SLA sweep (no setInterval on Workers)
-  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key } = await c.req.json().catch(() => ({}));
+  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key, payer_address } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
   // Per-certificate cap must stay <= the escrow contract's maxTxAmount —
@@ -743,6 +759,31 @@ app.post("/v1/payments/request", async (c) => {
   const payeeNorm = String(payee).trim().toLowerCase();
   const bl = await db.prepare("SELECT 1 AS x FROM blacklist WHERE address_norm = ?").bind(payeeNorm).first();
   if (bl) return c.json({ error: "blacklisted counterparty (fraud-confirmed)" }, 403);
+
+  // ---- v3 real escrow: on-chain payer lock ----
+  // When ONCHAIN_ESCROW=1, every certificate must be funded by the payer's
+  // own USDC locked on-chain at issuance (awaiting_lock → issued after the
+  // lock tx is verified). No operator float, no off-chain-only promises.
+  const onchainMode = c.env.ONCHAIN_ESCROW === "1";
+  let payerAddr: string | null = null;
+  let payeeAddr: string | null = null;
+  if (onchainMode) {
+    if (typeof payer_address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(payer_address))
+      return c.json({ error: "payer_address (0x… Base wallet) required in on-chain escrow mode" }, 400);
+    payerAddr = payer_address.toLowerCase();
+    // Resolve the payee to an on-chain address the same way settle-batch does:
+    // explicit 0x payee, else the counterparty agent's registered wallet.
+    if (/^0x[0-9a-fA-F]{40}$/.test(payeeNorm)) payeeAddr = payeeNorm;
+    else {
+      const payeeAgent = await findAgentByPayee(db, payeeNorm);
+      if (payeeAgent?.wallet_address && /^0x[0-9a-fA-F]{40}$/.test(payeeAgent.wallet_address))
+        payeeAddr = payeeAgent.wallet_address.toLowerCase();
+    }
+    if (!payeeAddr)
+      return c.json({ error: "payee has no resolvable Base wallet address (register wallet_address or use a 0x payee)" }, 400);
+    if (!c.env.ESCROW_ADDRESS || !c.env.USDC_ADDRESS)
+      return c.json({ error: "escrow not configured (ESCROW_ADDRESS/USDC_ADDRESS missing)" }, 500);
+  }
 
   const t = nowSec();
 
@@ -793,10 +834,11 @@ app.post("/v1/payments/request", async (c) => {
 
   const certId = newId("cert");
   const traceId = newId("trc");
-  // Anomaly-flagged certs are HELD for inspection (pending_review), never
-  // frozen and never scored against the agent.
-  const status = anomalyFlag ? "pending_review" : "issued";
-  const deadline = anomalyFlag ? null : slaDeadline(job_type, t);
+  // awaiting_lock (on-chain mode): cert exists but funds are NOT yet secured —
+  // it becomes 'issued' only after POST /v1/payments/:id/lock verifies the
+  // payer's lockCertificate tx on-chain.
+  const status = onchainMode ? "awaiting_lock" : anomalyFlag ? "pending_review" : "issued";
+  const deadline = (anomalyFlag || onchainMode) ? null : slaDeadline(job_type, t);
 
   // ① payment/certificate fee: 0.8% standard, 0.5% for owner-linked agents
   // whose parent group settled > $10k in the last 30 days (volume tier).
@@ -806,19 +848,21 @@ app.post("/v1/payments/request", async (c) => {
     `INSERT INTO certificates
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
-      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, settle_after, created_at)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, settle_after, created_at,
+      payer_address, payee_address)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
     feeMicro, 0, traceId, payeeNorm, request_key ?? null,
-    anomalyFlag ? null : t + 6 * 3600, t).run();
+    (anomalyFlag || onchainMode) ? null : t + 6 * 3600, t,
+    payerAddr, payeeAddr).run();
 
   // ---- grace-period credit: unsettled completed certs' available value can
   // back new payment requests without waiting 6h. Allocations record the draw
   // (to_ref = this child cert); a parent void cascades to freeze this cert.
   // Restricted rank gets NO credit line (enforced above).
   let creditUsed = 0;
-  if (!anomalyFlag && tierOf(agent.score) !== "restricted") {
+  if (!anomalyFlag && !onchainMode && tierOf(agent.score) !== "restricted") {
     const { results: creditCerts } = await db.prepare(
       "SELECT id, amount_micro_usdc FROM certificates WHERE agent_id = ? AND status = 'completed' AND settled_at IS NULL ORDER BY created_at"
     ).bind(agent.id).all<{ id: string; amount_micro_usdc: number }>();
@@ -963,17 +1007,43 @@ app.post("/v1/payments/request", async (c) => {
       console.log("ai fraud screen error:", e);
     }
   };
-  try {
-    c.executionCtx.waitUntil(aiScreen());
-  } catch {
-    aiScreen().catch(() => {});
+  // AI screen only applies to 'issued' certs — awaiting_lock certs are
+  // screened after the lock is confirmed (POST /v1/payments/:id/lock).
+  if (!onchainMode) {
+    try {
+      c.executionCtx.waitUntil(aiScreen());
+    } catch {
+      aiScreen().catch(() => {});
+    }
   }
 
-  if (anomalyFlag) {
+  if (anomalyFlag && !onchainMode) {
     await alert(db, agent.id, agent.parent_id, "rate_limit",
       `同一取引パターン（送信元×宛先×金額×ジョブ）の10秒以内${pairCount10}回目を検知：証明書 ${certId} を検査保留（pending_review）に回しました`, c.env.ALERT_WEBHOOK_URL);
     return c.json({ certificate_id: certId, status: "pending_review", reason: "velocity_anomaly",
       message: "identical payment pattern burst detected — held for AI inspection", trace_id: traceId }, 202);
+  }
+  if (onchainMode) {
+    const lockDeadline = t + LOCK_DEADLINE_SEC;
+    return c.json({
+      certificate_id: certId, status: "awaiting_lock",
+      amount_micro_usdc, job_type, score_at_issue: agent.score,
+      payment_fee_micro_usdc: feeMicro,
+      platform_fee_bps: feeBps,
+      trace_id: traceId,
+      lock: {
+        chain_id: LOCK_CHAIN_ID,
+        escrow: c.env.ESCROW_ADDRESS,
+        usdc: c.env.USDC_ADDRESS,
+        cert_id: certIdBytes32(certId),
+        payer: payerAddr,
+        payee: payeeAddr,
+        amount_micro_usdc,
+        fee_bps: PLATFORM_FEE_BPS,
+        deadline: lockDeadline,
+        instructions: "approve USDC to escrow, then call POST /v1/payments/:id/lock with {tx_hash} after your lockCertificate tx",
+      },
+    }, 201);
   }
   return c.json({
     certificate_id: certId, status: "issued",
@@ -985,6 +1055,47 @@ app.post("/v1/payments/request", async (c) => {
     trace_id: traceId,
     strict_audit: false,
   }, 201);
+});
+
+// Confirm the payer's on-chain lockCertificate() transaction, then promote
+// the certificate awaiting_lock → issued. Verifies the tx on-chain (to =
+// escrow, success, log event) — no trust in client-reported state.
+app.post("/v1/payments/:id/lock", async (c) => {
+  const db = c.env.DB;
+  const agent = await authenticate(c);
+  if (agent instanceof Response) return agent;
+  const cert = await db.prepare("SELECT * FROM certificates WHERE id = ?").bind(c.req.param("id")).first<CertRow>();
+  if (!cert || cert.agent_id !== agent.id) return c.json({ error: "certificate not found" }, 404);
+  if (cert.status === "issued" || cert.status === "completed")
+    return c.json({ ok: true, status: cert.status, idempotent: true });
+  if (cert.status !== "awaiting_lock")
+    return c.json({ error: `cannot lock from status ${cert.status}` }, 409);
+  const { tx_hash } = await c.req.json().catch(() => ({}));
+  if (typeof tx_hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(tx_hash))
+    return c.json({ error: "tx_hash (0x…64 hex) required" }, 400);
+
+  const ok = await verifyOnchainLock(c.env, {
+    txHash: tx_hash,
+    certId: cert.id,
+    payer: cert.payer_address ?? "",
+    payee: cert.payee_address ?? "",
+    amountMicro: cert.amount_micro_usdc,
+  });
+  if (!ok)
+    return c.json({ error: "on-chain lock verification failed (tx not found, failed, or params mismatch)" }, 422);
+
+  const t = nowSec();
+  const deadline = slaDeadline(cert.job_type, t);
+  const rel = await db.prepare(
+    "UPDATE certificates SET status = 'issued', sla_deadline = ?, settle_after = ?, onchain_lock_tx = ?, onchain_locked_at = ? WHERE id = ? AND status = 'awaiting_lock'"
+  ).bind(deadline, t + 6 * 3600, tx_hash.toLowerCase(), t, cert.id).run();
+  if ((rel.meta?.changes ?? 0) === 0)
+    return c.json({ error: "certificate state changed concurrently" }, 409);
+  await appendLog(db, {
+    agentId: agent.id, parentId: agent.parent_id, kind: "onchain_lock", refId: cert.id,
+    payload: { tx_hash: tx_hash.toLowerCase(), amount_micro_usdc: cert.amount_micro_usdc, payer: cert.payer_address },
+  });
+  return c.json({ ok: true, certificate_id: cert.id, status: "issued", sla_deadline: deadline, settle_after: t + 6 * 3600 });
 });
 
 app.post("/v1/payments/:id/complete", async (c) => {
@@ -1594,6 +1705,7 @@ app.get("/v1/settlement/chain-queue", async (c) => {
   const { results } = await db.prepare(
     `SELECT c.id, c.agent_id, c.parent_id, c.amount_micro_usdc, c.job_type,
             c.strict_audit, c.trace_id, c.payee_norm, c.created_at, c.settled_at,
+            c.payer_address, c.payee_address, c.onchain_lock_tx,
             a.name AS agent_name, a.wallet_address AS agent_wallet_address
      FROM certificates c LEFT JOIN agents a ON a.id = c.agent_id
      WHERE c.status = 'completed' AND c.settled_at IS NOT NULL AND c.chain_tx_hash IS NULL

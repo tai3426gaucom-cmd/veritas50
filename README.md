@@ -166,6 +166,17 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 
 **🧪 Base Sepolia デプロイ済み**: [`0xBF213D428b18B61CE970771959B6DA64b08E85A6`](https://sepolia.basescan.org/address/0xBF213D428b18B61CE970771959B6DA64b08E85A6)（deployer: `0x676594D2eAabA6CdB16A1567a898903b564eb72C`、テスト専用・公開アドレス。USDC=`0x036CbD...CF7e`）
 
+#### v3 実エスクロー（payer-funded lock, `ONCHAIN_ESCROW=1`）
+
+`ONCHAIN_ESCROW=1` を設定すると、証明書は **`awaiting_lock`** で発行され、payer自身のUSDCがオンチェーンでロックされるまで `issued` になりません（運営立て替えは一切使いません）。
+
+1. `POST /v1/payments/request` に `payer_address`（payerのBaseウォレット）を必須指定 → `lock` パラメータ（`cert_id`=keccak256(cert.id), `escrow`, `usdc`, `amount`, `fee_bps`, `deadline`）を返却
+2. payer が USDC を `approve` → VeritasEscrow v3 の `lockCertificate(certId, payer, payee, amount, feeBps, deadline)` を呼ぶ（`msg.sender == payer` 必須、`transferFrom` で資金ロック＋immutable登録）
+3. `POST /v1/payments/:id/lock {tx_hash}` → Worker がオンチェーンで tx 成功＋コントラクト登録内容（payer/payee/amount）を照合 → `issued` に昇格
+4. 以降は通常フロー（complete → 6h → settle-batch が approve + batchSettle のみ実行。ロック済みcertは `fund()`/`registerCertificate` 不要）
+
+安全上限：1件 ≤5 USDC、TVL ≤100 USDC（コントラクト側で強制）。**Base Sepolia テストネット専用** — メインネット有効化は法務確認後。
+
 #### オンチェーン清算ブリッジ（`contracts/scripts/settle-batch.ts`）
 
 API側は証明書の発行・監査・清算キューまでを管理し、実際のUSDC送金は**オペレーターEOAだけが実行**する設計。`settle-batch.ts` がこの橋渡しを自動化する：
