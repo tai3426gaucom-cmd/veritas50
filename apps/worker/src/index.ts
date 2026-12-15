@@ -12,6 +12,7 @@ import {
 } from "./lib";
 import {
   quoteDeposit, quoteDepositLive, paymentFeeMicro, PAYMENT_FEE_BPS,
+  STATE_GUARD_FEE_BPS, buildDepositTx, getLifiStatus,
   MICRO_USAGE_FEE_MICRO_USDC, FREE_TIER_MONTHLY_CALLS, currentMonth,
 } from "./fees";
 
@@ -24,6 +25,10 @@ export interface Env {
   /** Optional LI.FI API key (rate limits) and live-quote kill switch ("0" = off). */
   LIFI_API_KEY?: string;
   LIFI_LIVE?: string;
+  /** "1" enables non-custodial LI.FI tx building + status polling
+   *  (/v1/deposits/tx, /v1/deposits/status). Payer's wallet signs; operator
+   *  never custodies funds. */
+  LIFI_EXECUTION?: string;
   /** Explicit opt-in for /v1/master/seed-demo. Never set in production. */
   SEED_DEMO?: string;
   /** Per-certificate max amount in micro-USDC (default 5 USDC — must match
@@ -68,6 +73,7 @@ interface CertRow {
   payee_address?: string | null;
   onchain_lock_tx?: string | null;
   onchain_locked_at?: number | null;
+  state_guard?: number | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -218,6 +224,77 @@ async function getAgent(db: D1Database, id: string) {
 /** Resolve a payee string to a registered agent (by id or name), if any. */
 async function findAgentByPayee(db: D1Database, payeeNorm: string) {
   return db.prepare("SELECT * FROM agents WHERE id = ? OR lower(name) = ?").bind(payeeNorm, payeeNorm).first<AgentRow>();
+}
+
+// ---------- State Guard: clean savepoints + automatic rollback ----------
+// After every successful transaction we snapshot the agent's clean state
+// (score, violations, status, credential fingerprint). If the AI judge later
+// flags prompt-injection/brainwashing (or a severe identical-pattern loop is
+// rejected), the contaminated session is revoked — hmac_secret rotated — and
+// the agent is restored to its latest savepoint state.
+
+interface AgentSnapshot {
+  score: number; violations: number; status: string;
+  hmac_fingerprint: string; // sha256 prefix of hmac_secret — proves which credential was clean
+}
+
+async function agentSnapshot(agent: AgentRow): Promise<AgentSnapshot> {
+  return {
+    score: agent.score, violations: agent.violations, status: agent.status,
+    hmac_fingerprint: (await sha256Hex(agent.hmac_secret ?? "")).slice(0, 16),
+  };
+}
+
+/** Record a clean savepoint after a successful transaction. */
+async function recordSavepoint(db: D1Database, agent: AgentRow, certId: string) {
+  try {
+    const snap = await agentSnapshot(agent);
+    const stateHash = await sha256Hex(JSON.stringify(snap));
+    const { results } = await db.prepare(
+      "SELECT COALESCE(MAX(seq),0) m FROM agent_savepoints WHERE agent_id = ?"
+    ).bind(agent.id).all<{ m: number }>();
+    const seq = (results?.[0]?.m ?? 0) + 1;
+    await db.prepare(
+      "INSERT INTO agent_savepoints (id, agent_id, seq, state_hash, state_json, cert_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(newId("sp"), agent.id, seq, stateHash, JSON.stringify(snap), certId, nowSec()).run();
+    await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "savepoint", refId: certId,
+      payload: { seq, state_hash: stateHash } });
+  } catch (e) { console.log("savepoint error:", e); }
+}
+
+/** Revoke the contaminated session and restore the latest savepoint state.
+ *  Rotates hmac_secret (old credentials die instantly) and returns the new
+ *  secret ONCE so the caller can hand it to the parent/agent. */
+async function rollbackAgent(
+  db: D1Database, agent: AgentRow, reason: string, refId: string | null,
+  webhookUrl?: string,
+): Promise<{ rolled_back: boolean; new_hmac_secret?: string; restored_seq?: number }> {
+  try {
+    const { results } = await db.prepare(
+      "SELECT seq, state_json FROM agent_savepoints WHERE agent_id = ? ORDER BY seq DESC LIMIT 1"
+    ).bind(agent.id).all<{ seq: number; state_json: string }>();
+    const latest = results?.[0];
+    let snap: AgentSnapshot | null = null;
+    if (latest) { try { snap = JSON.parse(latest.state_json); } catch { /* ignore */ } }
+
+    const newSecret = randomSecret();
+    const t = nowSec();
+    // Restore clean state (or safe defaults if no savepoint exists yet).
+    const score = snap?.score ?? 50;
+    const violations = snap?.violations ?? agent.violations;
+    const status = snap?.status ?? "active";
+    await db.prepare(
+      "UPDATE agents SET hmac_secret = ?, score = ?, violations = ?, status = ?, rolled_back_at = ? WHERE id = ?"
+    ).bind(newSecret, score, violations, status, t, agent.id).run();
+    await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "state_rollback", refId,
+      payload: { reason, restored_seq: latest?.seq ?? null, new_credential_issued: true } });
+    await alert(db, agent.id, agent.parent_id, "state_rollback",
+      `AIセッション汚染を検知（${reason}）：認証情報を失効し、セーブポイント seq=${latest?.seq ?? "なし"} の正常状態へ自動ロールバックしました`, webhookUrl);
+    return { rolled_back: true, new_hmac_secret: newSecret, restored_seq: latest?.seq };
+  } catch (e) {
+    console.log("rollback error:", e);
+    return { rolled_back: false };
+  }
 }
 
 /** Sum of positive score_change deltas for an agent in the last 24h. */
@@ -725,7 +802,7 @@ app.post("/v1/payments/request", async (c) => {
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
   await sweepExpired(db, c.env.ALERT_WEBHOOK_URL); // lazy SLA sweep (no setInterval on Workers)
-  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key, payer_address } = await c.req.json().catch(() => ({}));
+  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key, payer_address, state_guard } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
   // Per-certificate cap must stay <= the escrow contract's maxTxAmount —
@@ -827,8 +904,12 @@ app.post("/v1/payments/request", async (c) => {
   await db.prepare("INSERT INTO rate_events (scope, agent_id, created_at) VALUES (?, ?, ?)")
     .bind(pairScope, agent.id, t).run();
 
-  if (pairCount60 >= PAIR_REJECT_AT)
+  if (pairCount60 >= PAIR_REJECT_AT) {
+    // Severe identical-pattern loop → treat as contamination: revoke session
+    // and roll back to the last clean savepoint.
+    await rollbackAgent(db, agent, "velocity_loop_40x60s", null, c.env.ALERT_WEBHOOK_URL);
     return c.json({ error: "rate limit: identical payment pattern too frequent" }, 429);
+  }
 
   const anomalyFlag = pairCount10 >= PAIR_REVIEW_AT;
 
@@ -842,20 +923,22 @@ app.post("/v1/payments/request", async (c) => {
 
   // ① payment/certificate fee: 0.8% standard, 0.5% for owner-linked agents
   // whose parent group settled > $10k in the last 30 days (volume tier).
-  const feeBps = await effectiveFeeBps(db, agent);
+  // State Guard option: +0.4% on top of the standard fee (120bps on-chain).
+  const wantsStateGuard = state_guard === true;
+  const feeBps = (await effectiveFeeBps(db, agent)) + (wantsStateGuard ? STATE_GUARD_FEE_BPS : 0);
   const feeMicro = paymentFeeMicro(amount_micro_usdc, feeBps);
   await db.prepare(
     `INSERT INTO certificates
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
       payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, settle_after, created_at,
-      payer_address, payee_address)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payer_address, payee_address, state_guard)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
     feeMicro, 0, traceId, payeeNorm, request_key ?? null,
     (anomalyFlag || onchainMode) ? null : t + 6 * 3600, t,
-    payerAddr, payeeAddr).run();
+    payerAddr, payeeAddr, wantsStateGuard ? 1 : 0).run();
 
   // ---- grace-period credit: unsettled completed certs' available value can
   // back new payment requests without waiting 6h. Allocations record the draw
@@ -1001,6 +1084,9 @@ app.post("/v1/payments/request", async (c) => {
           });
           await alert(db, agent.id, agent.parent_id, "ai_fraud",
             `Workers AIが証明書 ${certId} を不正送金の疑いと判定：証明書のみ却下しました（スコア減点なし）`, c.env.ALERT_WEBHOOK_URL);
+          // Brainwashing/injection detected → auto state rollback: revoke the
+          // contaminated session and restore the latest clean savepoint.
+          await rollbackAgent(db, agent, "ai_fraud_detected", certId, c.env.ALERT_WEBHOOK_URL);
         }
       }
     } catch (e) {
@@ -1030,6 +1116,7 @@ app.post("/v1/payments/request", async (c) => {
       amount_micro_usdc, job_type, score_at_issue: agent.score,
       payment_fee_micro_usdc: feeMicro,
       platform_fee_bps: feeBps,
+      state_guard: wantsStateGuard,
       trace_id: traceId,
       lock: {
         chain_id: LOCK_CHAIN_ID,
@@ -1039,7 +1126,7 @@ app.post("/v1/payments/request", async (c) => {
         payer: payerAddr,
         payee: payeeAddr,
         amount_micro_usdc,
-        fee_bps: PLATFORM_FEE_BPS,
+        fee_bps: wantsStateGuard ? 120 : PLATFORM_FEE_BPS,
         deadline: lockDeadline,
         instructions: "approve USDC to escrow, then call POST /v1/payments/:id/lock with {tx_hash} after your lockCertificate tx",
       },
@@ -1052,6 +1139,7 @@ app.post("/v1/payments/request", async (c) => {
     amount_micro_usdc, job_type, score_at_issue: agent.score,
     payment_fee_micro_usdc: feeMicro,
     platform_fee_bps: feeBps,
+    state_guard: wantsStateGuard,
     trace_id: traceId,
     strict_audit: false,
   }, 201);
@@ -1134,6 +1222,8 @@ app.post("/v1/payments/:id/complete", async (c) => {
   await db.prepare("UPDATE certificates SET status = 'completed', completed_at = ? WHERE id = ?").bind(t, cert.id).run();
   await appendLog(db, { agentId: agent.id, parentId: agent.parent_id, kind: "complete", refId: cert.id,
     payload: { execution_hash: executionHash, result_hash: await sha256Hex(JSON.stringify(result ?? {})), trace_id: cert.trace_id ?? null } });
+  // Clean savepoint: this transaction completed normally — snapshot state.
+  await recordSavepoint(db, agent, cert.id);
 
   // Reputation growth: proportional bonus, daily cap, standalone score cap,
   // and wash-trade zeroing (same-parent counterparty or same pair completed
@@ -1664,6 +1754,74 @@ app.post("/v1/deposits/quote", async (c) => {
   return c.json({ ...q, fee_source: "estimate", settlement_chain: "base" });
 });
 
+// Non-custodial LI.FI execution: build the transactionRequest the PAYER's own
+// wallet must sign (toAddress = payer's Base wallet — operator never custodies).
+// Gated by LIFI_EXECUTION=1.
+app.post("/v1/deposits/tx", async (c) => {
+  if (c.env.LIFI_EXECUTION !== "1")
+    return c.json({ error: "LI.FI execution disabled (LIFI_EXECUTION!=1)" }, 404);
+  const { source_chain, amount_micro_usdc, payer_address } = await c.req.json().catch(() => ({}));
+  const built = await buildDepositTx(source_chain, amount_micro_usdc, payer_address ?? "", c.env.LIFI_API_KEY);
+  if (!built) return c.json({ error: "unsupported chain/amount or lifi unavailable" }, 422);
+  if ("error" in built) return c.json(built, 422);
+  return c.json({
+    ...built,
+    to_chain: "base", to_chain_id: 8453,
+    to_token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // Base USDC
+    to_address: String(payer_address).toLowerCase(),
+    non_custodial: true,
+    next_step: "sign transactionRequest with the payer wallet, then poll GET /v1/deposits/status?txHash=0x… until DONE; afterwards approve USDC and call lockCertificate()",
+  });
+});
+
+// Poll LI.FI bridge status for a source-chain tx hash.
+app.get("/v1/deposits/status", async (c) => {
+  if (c.env.LIFI_EXECUTION !== "1")
+    return c.json({ error: "LI.FI execution disabled (LIFI_EXECUTION!=1)" }, 404);
+  const txHash = c.req.query("txHash") ?? "";
+  const st = await getLifiStatus(txHash, c.env.LIFI_API_KEY);
+  if (!st) return c.json({ error: "lifi status unavailable" }, 502);
+  if ("error" in st) return c.json(st, 422);
+  return c.json({
+    tx_hash: txHash, status: st.status ?? null, substatus: st.substatus ?? null,
+    done: st.status === "DONE",
+    receiving_tx_hash: st.receiving?.txHash ?? null,
+    next_step: st.status === "DONE"
+      ? "USDC arrived on Base — approve escrow and call lockCertificate(), then POST /v1/payments/:id/lock"
+      : "bridge in progress — poll again",
+  });
+});
+
+// ---------- State Guard: savepoints & rollback status ----------
+
+app.get("/v1/agents/me/state-guard", async (c) => {
+  const agent = await authenticate(c);
+  if (agent instanceof Response) return agent;
+  const db = c.env.DB;
+  const { results } = await db.prepare(
+    "SELECT seq, state_hash, cert_id, created_at FROM agent_savepoints WHERE agent_id = ? ORDER BY seq DESC LIMIT 10"
+  ).bind(agent.id).all();
+  const last = await db.prepare(
+    "SELECT payload, created_at FROM audit_logs WHERE agent_id = ? AND kind = 'state_rollback' ORDER BY created_at DESC LIMIT 1"
+  ).bind(agent.id).first<{ payload: string; created_at: number }>();
+  return c.json({
+    agent_id: agent.id,
+    state_guard_fee_bps: STATE_GUARD_FEE_BPS,
+    savepoints: results ?? [],
+    last_rollback: last ? { at: last.created_at, ...JSON.parse(last.payload) } : null,
+    rolled_back_at: (agent as any).rolled_back_at ?? null,
+  });
+});
+
+// Manual rollback trigger (agent self-service). Rotates credentials and
+// restores the latest clean savepoint; the NEW secret is returned once.
+app.post("/v1/agents/me/state-guard/rollback", async (c) => {
+  const agent = await authenticate(c);
+  if (agent instanceof Response) return agent;
+  const r = await rollbackAgent(c.env.DB, agent, "manual_request", null, c.env.ALERT_WEBHOOK_URL);
+  return c.json({ ok: r.rolled_back, ...r, note: "old credentials are revoked — use new_hmac_secret for subsequent requests" });
+});
+
 // ---------- settlement queue ----------
 
 app.get("/v1/settlement/queue", async (c) => {
@@ -1705,7 +1863,7 @@ app.get("/v1/settlement/chain-queue", async (c) => {
   const { results } = await db.prepare(
     `SELECT c.id, c.agent_id, c.parent_id, c.amount_micro_usdc, c.job_type,
             c.strict_audit, c.trace_id, c.payee_norm, c.created_at, c.settled_at,
-            c.payer_address, c.payee_address, c.onchain_lock_tx,
+            c.payer_address, c.payee_address, c.onchain_lock_tx, c.state_guard,
             a.name AS agent_name, a.wallet_address AS agent_wallet_address
      FROM certificates c LEFT JOIN agents a ON a.id = c.agent_id
      WHERE c.status = 'completed' AND c.settled_at IS NOT NULL AND c.chain_tx_hash IS NULL

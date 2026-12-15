@@ -37,6 +37,7 @@ contract VeritasEscrow {
     // ---- constants ----
     uint16 public constant SPECIAL_FEE_BPS = 1500;   // 15% — confirmed-fraud audit fee
     uint16 public constant PLATFORM_FEE_BPS = 80;    // 0.8% — standard platform fee on settlement
+    uint16 public constant STATE_GUARD_FEE_BPS = 120; // 1.2% — platform fee + State Guard option (0.4%)
     uint256 public constant BPS = 10_000;
     // Safety caps (owner-adjustable for ops/multisig; defaults sized for testnet)
     uint256 public constant DEFAULT_MAX_TX_AMOUNT = 5 * 1e6;   // 5 USDC per certificate
@@ -150,7 +151,7 @@ contract VeritasEscrow {
         if (amountMicroUsdc > maxTxAmount) revert ExceedsMaxTxAmount(amountMicroUsdc, maxTxAmount);
         // feeBps committed at registration: 0 (no fee), PLATFORM_FEE_BPS (0.8%
         // standard platform fee), or SPECIAL_FEE_BPS (15% strict-audit fee).
-        if (feeBps != 0 && feeBps != PLATFORM_FEE_BPS && feeBps != SPECIAL_FEE_BPS)
+        if (feeBps != 0 && feeBps != PLATFORM_FEE_BPS && feeBps != STATE_GUARD_FEE_BPS && feeBps != SPECIAL_FEE_BPS)
             revert BadFeeBps(feeBps);
         if (deadline <= block.timestamp) revert DeadlineInPast();
         if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);
@@ -180,7 +181,7 @@ contract VeritasEscrow {
         if (payer == address(0) || payee == address(0)) revert ZeroAddress();
         if (amountMicroUsdc == 0) revert ZeroAmount();
         if (amountMicroUsdc > maxTxAmount) revert ExceedsMaxTxAmount(amountMicroUsdc, maxTxAmount);
-        if (feeBps != 0 && feeBps != PLATFORM_FEE_BPS && feeBps != SPECIAL_FEE_BPS)
+        if (feeBps != 0 && feeBps != PLATFORM_FEE_BPS && feeBps != STATE_GUARD_FEE_BPS && feeBps != SPECIAL_FEE_BPS)
             revert BadFeeBps(feeBps);
         if (deadline <= block.timestamp) revert DeadlineInPast();
         if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);

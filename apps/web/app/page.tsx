@@ -403,6 +403,41 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
     </div>
   );
 
+  // Non-custodial LI.FI bridge card: builds a transactionRequest the payer's
+  // own wallet signs — Veritas50 never custodies funds.
+  const BridgeCard = () => {
+    const [src, setSrc] = useState("ethereum");
+    const [amt, setAmt] = useState("10");
+    const [payer, setPayer] = useState("");
+    const [txHash, setTxHash] = useState("");
+    const [out, setOut] = useState("");
+    const call = async (path: string, body?: unknown) => {
+      const r = await fetch(API + path, body
+        ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+        : {});
+      setOut(JSON.stringify(await r.json(), null, 2).slice(0, 3000));
+    };
+    return (
+      <div className="card">
+        <b>{t("bridgeTitle")}</b>
+        <div className="muted" style={{ fontSize: 12, margin: "6px 0" }}>{t("bridgeNonCustodial")}</div>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <select value={src} onChange={e => setSrc(e.target.value)}>
+            {["ethereum", "arbitrum", "optimism", "polygon", "solana"].map(c => <option key={c}>{c}</option>)}
+          </select>
+          <input value={amt} onChange={e => setAmt(e.target.value)} placeholder={t("bridgeAmount")} style={{ width: 110 }} />
+          <input value={payer} onChange={e => setPayer(e.target.value)} placeholder={t("bridgePayer")} style={{ flex: 1, minWidth: 200 }} />
+          <button className="secondary" onClick={() => call("/v1/deposits/tx", { source_chain: src, amount_micro_usdc: Math.round(parseFloat(amt || "0") * 1e6), payer_address: payer })}>{t("bridgeBuild")}</button>
+        </div>
+        <div className="row" style={{ gap: 8, marginTop: 8 }}>
+          <input value={txHash} onChange={e => setTxHash(e.target.value)} placeholder="0x… tx hash" style={{ flex: 1 }} />
+          <button className="secondary" onClick={() => call(`/v1/deposits/status?txHash=${encodeURIComponent(txHash)}`)}>{t("bridgeCheck")}</button>
+        </div>
+        {out && <pre className="mono" style={{ fontSize: 11, marginTop: 8, whiteSpace: "pre-wrap", maxHeight: 220, overflow: "auto" }}>{out}</pre>}
+      </div>
+    );
+  };
+
   // Core-flow stepper (Home): Register → Score → Cert → Settlement → Audit
   const FLOW_STEPS: { tab: Tab; icon: any; key: string; count: number; sub: string }[] = [
     { tab: "agents", icon: Users, key: "flowStepRegister", count: agents.length, sub: "flowSubAgents" },
@@ -537,13 +572,16 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 • {t("feeStd")}<br />
                 • {t("feeGuaranteeOpt")}<br />
                 • {t("linkOwnerNote")}<br />
-                • {t("feeApi")}
+                • {t("feeApi")}<br />
+                • {t("feeStateGuard")}
               </div>
             </div>
 
             <div className="card" style={{ borderColor: "rgba(148,163,184,0.25)" }}>
               <div className="muted" style={{ fontSize: 12, lineHeight: 1.7 }}>{t("disclaimer")}</div>
             </div>
+
+            <BridgeCard />
           </>
         )}
 
@@ -876,7 +914,8 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 • {t("feeStd")}<br />
                 • {t("feeGuaranteeOpt")}<br />
                 • {t("linkOwnerNote")}<br />
-                • {t("feeApi")}
+                • {t("feeApi")}<br />
+                • {t("feeStateGuard")}
               </div>
               <div className="muted" style={{ fontSize: 12, lineHeight: 1.7, marginTop: 10 }}>{t("disclaimer")}</div>
             </div>

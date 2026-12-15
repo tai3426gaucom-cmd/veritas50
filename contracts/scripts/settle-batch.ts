@@ -66,6 +66,7 @@ const ESCROW_ADDRESS = process.env.ESCROW_ADDRESS ?? "";
 const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE ?? 20));
 const CERT_IDS = (process.env.CERT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const SPECIAL_FEE_BPS = 1500;
+const STATE_GUARD_FEE_BPS = 120; // platform 80bps + State Guard option 40bps
 const STRICT_AUDIT_FEE_BPS = Number(process.env.STRICT_AUDIT_FEE_BPS ?? 0);
 // Standard platform fee committed on-chain at registration: 80bps = 0.8%.
 // Requires a contract build that allows feeBps=80 (post-fee-upgrade deploy).
@@ -97,6 +98,7 @@ interface ChainQueueCert {
   amount_micro_usdc: number;
   job_type: string;
   strict_audit: number;
+  state_guard?: number;
   trace_id: string | null;
   payee_norm: string | null;
   payee_wallet_address: string | null;
@@ -138,8 +140,8 @@ async function main() {
   if (!PARENT_TOKEN || !MASTER_TOKEN)
     throw new Error("VERITAS_PARENT_TOKEN and VERITAS_MASTER_TOKEN env vars are required");
   for (const [name, v] of [["STRICT_AUDIT_FEE_BPS", STRICT_AUDIT_FEE_BPS], ["PLATFORM_FEE_BPS", PLATFORM_FEE_BPS]] as const) {
-    if (![0, 80, SPECIAL_FEE_BPS].includes(v))
-      throw new Error(`${name} must be 0, 80 (0.8% platform) or ${SPECIAL_FEE_BPS} (15% audit)`);
+    if (![0, 80, 120, SPECIAL_FEE_BPS].includes(v))
+      throw new Error(`${name} must be 0, 80 (0.8% platform), 120 (1.2% +State Guard) or ${SPECIAL_FEE_BPS} (15% audit)`);
   }
 
   const [deployer] = await ethers.getSigners();
@@ -189,7 +191,7 @@ async function main() {
     payable.push({
       cert, certId, payee, payer: onchain.payer,
       amount: BigInt(cert.amount_micro_usdc),
-      feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : PLATFORM_FEE_BPS,
+      feeBps: cert.strict_audit ? STRICT_AUDIT_FEE_BPS : cert.state_guard ? STATE_GUARD_FEE_BPS : PLATFORM_FEE_BPS,
       registered, lockedFunded,
     });
   }
