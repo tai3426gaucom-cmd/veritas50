@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   Home, Users, ArrowLeftRight, ShieldCheck, Settings as SettingsIcon,
-  Copy, Check, ShieldAlert, Sun, Moon,
+  Copy, Check, ShieldAlert, Sun, Moon, Wallet, Search, Plus,
 } from "lucide-react";
 import {
   LANGS, DEFAULT_LANG, tk, localizeAlert, localizeReason, summarizeLogL,
@@ -13,22 +13,22 @@ import {
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787";
 
-type Tab = "home" | "agents" | "settlements" | "security" | "settings";
+type Tab = "home" | "payments" | "balance" | "agents" | "search" | "security" | "settings";
 
 interface Agent {
   id: string; name: string; parent_id: string | null; score: number; violations: number;
   status: string; tier: string; policy: { spending_limit_micro: number | null; whitelist_only: number } | null;
 }
 interface Alert { id: number; agent_id: string; kind: string; message: string; read: number; created_at: number }
-interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number; completed_at?: number | null; settled_at?: number | null; payment_fee_micro_usdc?: number; strict_audit?: number; trace_id?: string }
+interface Cert { id: string; agent_id: string; status: string; amount_micro_usdc: number; job_type: string; sla_deadline: number | null; created_at: number; completed_at?: number | null; settled_at?: number | null; payment_fee_micro_usdc?: number; strict_audit?: number; trace_id?: string; settle_after?: number | null; dispute_until?: number | null }
 interface Log { seq: number; agent_id: string; kind: string; hash: string; created_at: number; summary?: string; detail?: any }
 
 const TABS: { id: Tab; icon: any; key: string }[] = [
   { id: "home", icon: Home, key: "tabHome" },
+  { id: "payments", icon: ArrowLeftRight, key: "tabPayments" },
+  { id: "balance", icon: Wallet, key: "tabBalance" },
   { id: "agents", icon: Users, key: "tabAgents" },
-  { id: "settlements", icon: ArrowLeftRight, key: "tabSettlements" },
-  { id: "security", icon: ShieldCheck, key: "tabSecurity" },
-  { id: "settings", icon: SettingsIcon, key: "tabSettings" },
+  { id: "search", icon: Search, key: "tabSearch" },
 ];
 
 // micro-USDC -> "$2.50 USDC"
@@ -131,6 +131,9 @@ export default function Dashboard() {
   const tourTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
   const [copiedKey, setCopiedKey] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [period, setPeriod] = useState<"week" | "month" | "year" | "all">("month");
+  const [paySub, setPaySub] = useState<"all" | "protected" | "claimable" | "final" | "disputed">("all");
+  const [qaOpen, setQaOpen] = useState(false);
 
   const t = (k: string) => tk(lang, k);
 
@@ -366,6 +369,100 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
   const issuedCount = certs.filter(c => ["issued", "completed", "settled"].includes(c.status)).length;
   const scoreColor = (s: number) => (s >= 85 ? "var(--emerald)" : s >= 50 ? "var(--amber)" : "var(--red)");
 
+  // ---- Stripe-style period comparison (home) ----
+  const PERIOD_SEC: Record<string, number> = { week: 7 * 86400, month: 30 * 86400, year: 365 * 86400, all: Infinity };
+  const periodWindow = (() => {
+    const span = PERIOD_SEC[period];
+    if (!isFinite(span)) return { cur: 0, prev: Infinity };
+    const end = Math.floor(Date.now() / 1000);
+    return { cur: end - span, prev: end - 2 * span };
+  })();
+  const inWin = (ts: number | null | undefined, lo: number, hi = Infinity) =>
+    !!ts && ts >= lo && ts < hi;
+  const curCerts = certs.filter(c => inWin(c.created_at, periodWindow.cur));
+  const prevCerts = certs.filter(c => inWin(c.created_at, periodWindow.prev, periodWindow.cur));
+  const volOf = (list: Cert[]) => list.filter(c => ["issued", "completed", "settled"].includes(c.status))
+    .reduce((a, c) => a + c.amount_micro_usdc, 0) / 1e6;
+  const volCur = volOf(curCerts), volPrev = volOf(prevCerts);
+  const volAgentsCur = new Set(curCerts.map(c => c.agent_id)).size || agents.length || 1;
+  const avgCur = volCur / volAgentsCur, avgPrev = volPrev / (new Set(prevCerts.map(c => c.agent_id)).size || agents.length || 1);
+  const RISK_KINDS = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "ai_fraud_flag", "blacklist", "settlement_reject", "state_guard_rollback"]);
+  const riskIn = (lo: number, hi = Infinity) => logs.filter(l => RISK_KINDS.has(l.kind) && inWin(l.created_at, lo, hi)).length;
+  const riskCur = riskIn(periodWindow.cur), riskPrev = riskIn(periodWindow.prev, periodWindow.cur);
+  const disputeIn = (lo: number, hi = Infinity) => logs.filter(l => l.kind === "dispute" && inWin(l.created_at, lo, hi)).length;
+  const dispCur = disputeIn(periodWindow.cur), dispPrev = disputeIn(periodWindow.prev, periodWindow.cur);
+  const certsInCur = curCerts.filter(c => ["issued", "completed", "settled"].includes(c.status)).length || 1;
+  const disputeRateCur = (dispCur / certsInCur) * 100, disputeRatePrev = (dispPrev / (prevCerts.filter(c => ["issued", "completed", "settled"].includes(c.status)).length || 1)) * 100;
+  // TVL: USDC currently locked in escrow (awaiting_lock/issued/completed, unsettled)
+  const lockedMicro = certs.filter(c => !c.settled_at && ["awaiting_lock", "issued", "completed"].includes(c.status))
+    .reduce((a, c) => a + c.amount_micro_usdc, 0);
+  const TVL_CAP_MICRO = 100_000_000; // $100 safety cap
+  const withdrawnMicro = certs.filter(c => !!c.settled_at).reduce((a, c) => a + c.amount_micro_usdc, 0);
+
+  const pctChange = (cur: number, prev: number) => {
+    if (prev === 0) return cur === 0 ? 0 : 100;
+    return Math.round(((cur - prev) / prev) * 1000) / 10;
+  };
+  const CompareCard = ({ title, prev, cur, fmt, invert = false }: {
+    title: string; prev: number; cur: number; fmt: (v: number) => string; invert?: boolean;
+  }) => {
+    const d = pctChange(cur, prev);
+    const cls = d === 0 ? "flat" : (d > 0) !== invert ? "up" : "down";
+    return (
+      <div className="cmp-card">
+        <div className="cmp-head">
+          <span className="cmp-title">{title}</span>
+          <span className={`cmp-badge ${cls}`}>{d > 0 ? "+" : ""}{d}%</span>
+        </div>
+        <div className="cmp-vals">
+          <div className="cmp-side"><div className="lbl">{t("prevVs")}</div><div className="cmp-num muted">{fmt(prev)}</div></div>
+          <div className="cmp-side"><div className="lbl">{period === "all" ? t("periodAll") : t(period === "week" ? "periodWeek" : period === "month" ? "periodMonth" : "periodYear")}</div><div className="cmp-num cur">{fmt(cur)}</div></div>
+        </div>
+      </div>
+    );
+  };
+
+  // Stripe-style line chart: always renders (zero → flat #635BFF line + pill)
+  const MiniLine = ({ data, h = 72 }: { data: number[]; h?: number }) => {
+    const W = 600, H = h, pad = 10;
+    const max = Math.max(1, ...data);
+    const n = Math.max(2, data.length);
+    const x = (i: number) => pad + (i / (n - 1)) * (W - 2 * pad);
+    const y = (v: number) => H - pad - (v / max) * (H - 2 * pad);
+    const pts = data.map((v, j) => `${x(j).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+    return (
+      <div>
+        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="line-chart" style={{ height: h }}>
+          {[0.33, 0.66].map(g => (
+            <line key={g} x1={pad} x2={W - pad} y1={H * g} y2={H * g} stroke="#262630" strokeWidth="1" />
+          ))}
+          {n >= 2 && [0.25, 0.5, 0.75].map(g => (
+            <line key={"v" + g} x1={W * g} x2={W * g} y1={pad} y2={H - pad} stroke="#262630" strokeWidth="1" strokeDasharray="3 4" />
+          ))}
+          <polyline points={pts} fill="none" stroke="#635BFF" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+          <circle cx={x(0)} cy={y(data[0] ?? 0)} r="3.5" fill="#635BFF" />
+        </svg>
+        <div className="chart-date-labels"><span>{new Date((curCerts[0]?.created_at ?? Date.now() / 1000) * 1000).toLocaleDateString()}</span><span>{new Date().toLocaleDateString()}</span></div>
+      </div>
+    );
+  };
+
+  // payments sub-tab bucketing (mirrors worker escrow_state)
+  const escrowBucket = (c: Cert): "protected" | "claimable" | "final" | "disputed" | "other" => {
+    const t = Math.floor(Date.now() / 1000);
+    if (["rejected", "frozen", "cancelled", "expired"].includes(c.status)) return "disputed";
+    if (c.settled_at) return "final";
+    if (c.status === "awaiting_lock" || c.status === "pending_review") return "protected";
+    if (c.status !== "issued" && c.status !== "completed") return "other";
+    if (!c.settle_after || t < c.settle_after) return "protected";
+    if (c.dispute_until && t < c.dispute_until) return "claimable";
+    return "final";
+  };
+  const payList = certs
+    .filter(c => paySub === "all" || escrowBucket(c) === paySub)
+    .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
+
+
   // ---- defense feed: security-relevant audit events, newest first ----
   const DEF_KINDS = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "strict_audit", "ai_fraud_flag", "blacklist", "settlement_reject", "violation", "violation_cascade"]);
   const BLOCK_KINDS = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "ai_fraud_flag", "blacklist", "settlement_reject"]);
@@ -442,8 +539,8 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
   const FLOW_STEPS: { tab: Tab; icon: any; key: string; count: number; sub: string }[] = [
     { tab: "agents", icon: Users, key: "flowStepRegister", count: agents.length, sub: "flowSubAgents" },
     { tab: "agents", icon: ShieldCheck, key: "flowStepScore", count: verifiedAgents, sub: "flowSubVerified" },
-    { tab: "settlements", icon: ArrowLeftRight, key: "flowStepPayment", count: issuedCount, sub: "flowSubCerts" },
-    { tab: "settlements", icon: ArrowLeftRight, key: "flowStepSettle", count: settledCount, sub: "flowSubSettled" },
+    { tab: "payments", icon: ArrowLeftRight, key: "flowStepPayment", count: issuedCount, sub: "flowSubCerts" },
+    { tab: "payments", icon: ArrowLeftRight, key: "flowStepSettle", count: settledCount, sub: "flowSubSettled" },
     { tab: "security", icon: ShieldCheck, key: "flowStepAudit", count: chain?.ok === true ? 1 : 0, sub: "flowSubChain" },
   ];
   const FlowBar = () => (
@@ -501,6 +598,18 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
             <span className="api-dot" />
             {apiState === "ok" ? `${t("apiConnected")}${apiMs != null ? ` · ${apiMs}ms` : ""}` : apiState === "err" ? t("apiError") : t("apiConnecting")}
           </span>
+          <div className="fab-wrap">
+            <button className="fab" onClick={() => setQaOpen(o => !o)} aria-label="Quick actions"><Plus size={20} /></button>
+            {qaOpen && (
+              <div className="fab-menu">
+                <button onClick={() => { setQaOpen(false); setTab("payments"); }}><ArrowLeftRight size={15} />{t("qaTestPay")}</button>
+                <button onClick={() => { setQaOpen(false); setCiTab("register"); setShowConnect(true); }}><Users size={15} />{t("qaRegister")}</button>
+                <button onClick={() => { setQaOpen(false); setTab("balance"); }}><Wallet size={15} />{t("qaBridge")}</button>
+                <button onClick={() => { setQaOpen(false); setTab("security"); }}><ShieldCheck size={15} />{t("qaSecurity")}</button>
+                <button onClick={() => { setQaOpen(false); setTab("settings"); }}><SettingsIcon size={15} />{t("qaSettings")}</button>
+              </div>
+            )}
+          </div>
           <button className="connect-btn" onClick={() => setShowConnect(true)}>{t("connectIntegrate")}</button>
           <button className="theme-btn secondary" onClick={toggleTheme} aria-label="Toggle theme">
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
@@ -514,16 +623,37 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
         {/* ============ HOME ============ */}
         {tab === "home" && (
           <>
-            <div className="home-hero">
-              <div>
-                <h1><span className="grad-text">Veritas50</span><small>{t("subtitle")}</small></h1>
-                <div className="muted mono" style={{ marginTop: 4 }}>{API}</div>
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 14 }}>
+              <div className="period-pills">
+                {([["week", "periodWeek"], ["month", "periodMonth"], ["year", "periodYear"], ["all", "periodAll"]] as const).map(([k, key]) => (
+                  <button key={k} className={`period-pill ${period === k ? "active" : ""}`} onClick={() => setPeriod(k)}>{t(key)}</button>
+                ))}
               </div>
-              <div className="hero-actions">
-                <button onClick={copyMcp}>{copied ? <Check size={15} /> : <Copy size={15} />} {copied ? t("mcpCopied") : t("copyMcp")}</button>
+              <div className="row" style={{ gap: 8 }}>
+                <button className="secondary" onClick={copyMcp}>{copied ? <Check size={14} /> : <Copy size={14} />} {copied ? t("mcpCopied") : t("copyMcp")}</button>
                 <button className="secondary" onClick={refresh}>{t("refresh")}</button>
-                <button className="secondary" onClick={() => post("/v1/audit/run", {}, t("runAudit"))}>{t("runAudit")}</button>
               </div>
+            </div>
+
+            <div className="cmp-grid">
+              <CompareCard title={t("kpiVolume")} prev={volPrev} cur={volCur} fmt={v => `$${v.toFixed(2)}`} />
+              <div className="cmp-card">
+                <div className="cmp-head"><span className="cmp-title">{t("kpiTvl")}</span></div>
+                <div className="cmp-vals" style={{ display: "block" }}>
+                  <div className="bal-num">${(lockedMicro / 1e6).toFixed(2)}</div>
+                  <div className="bal-sub">{t("balTvlNote")}</div>
+                  <div className="tvl-track"><div className="tvl-fill" style={{ width: `${Math.min(100, (lockedMicro / TVL_CAP_MICRO) * 100)}%` }} /></div>
+                  <div className="bal-sub">cap ${TVL_CAP_MICRO / 1e6}.00 USDC</div>
+                </div>
+              </div>
+              <CompareCard title={t("kpiAvg")} prev={avgPrev} cur={avgCur} fmt={v => `$${v.toFixed(2)}`} />
+              <CompareCard title={t("kpiRisk")} prev={riskPrev} cur={riskCur} fmt={v => String(Math.round(v))} invert />
+              <CompareCard title={t("kpiDispute")} prev={disputeRatePrev} cur={disputeRateCur} fmt={v => `${v.toFixed(2)}%`} invert />
+            </div>
+
+            <div className="card" style={{ marginTop: 14 }}>
+              <div className="cmp-title" style={{ marginBottom: 8 }}>{t("kpiVolume")} — USDC</div>
+              <MiniLine data={curCerts.map(c => c.amount_micro_usdc / 1e6)} />
             </div>
 
             <FlowBar />
@@ -540,32 +670,6 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               );
             })()}
 
-            <div className="kpi-grid">
-              <div className="kpi"><div className="kpi-label">{t("kpiSettled")}</div><div className="kpi-value">{fmtUsdc(totalSettled)}</div></div>
-              <div className="kpi"><div className="kpi-label">{t("kpiBlocked")}</div><div className="kpi-value">{blockedAnomalies}</div></div>
-              <div className="kpi"><div className="kpi-label">{t("kpiVerified")}</div><div className="kpi-value">{verifiedAgents}<span className="kpi-sub"> / {agents.length}</span></div></div>
-            </div>
-
-            <div className="chart-grid">
-              <div className="card chart-card">
-                <div className="chart-title">{t("chartSettled")}</div>
-                <AreaChart idp="ch1" h={110} fmt={usdFmt}
-                  series={[{ data: settledData, color: "#8b5cf6", fill: "#8b5cf6" }]} />
-              </div>
-              <div className="card chart-card">
-                <div className="chart-title">{t("chartBlocked")}</div>
-                <AreaChart idp="ch2" h={110}
-                  series={[
-                    { data: goodData, color: "#10b981", fill: "#10b981" },
-                    { data: badData, color: "#ef4444", fill: "#ef4444" },
-                  ]} />
-                <div className="chart-legend">
-                  <span><i style={{ background: "#10b981" }} />{t("chartGood")}</span>
-                  <span><i style={{ background: "#ef4444" }} />{t("chartBad")}</span>
-                </div>
-              </div>
-            </div>
-
             <div className="card">
               <b>{t("feesTitle")}</b>
               <div className="muted" style={{ marginTop: 8 }}>
@@ -573,15 +677,15 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 • {t("feeGuaranteeOpt")}<br />
                 • {t("linkOwnerNote")}<br />
                 • {t("feeApi")}<br />
-                • {t("feeStateGuard")}
+                • {t("feeStateGuard")}<br />
+                • {t("feeEscrowWindow")}<br />
+                • {t("feeIntegrator")}
               </div>
             </div>
 
             <div className="card" style={{ borderColor: "rgba(148,163,184,0.25)" }}>
               <div className="muted" style={{ fontSize: 12, lineHeight: 1.7 }}>{t("disclaimer")}</div>
             </div>
-
-            <BridgeCard />
           </>
         )}
 
@@ -698,15 +802,27 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
         )}
 
         {/* ============ SETTLEMENTS ============ */}
-        {tab === "settlements" && (
+        {tab === "payments" && (
           <>
             <h2>{t("certsTitle")}</h2>
-            <h3 className="sub-h">{t("queueTitle")}</h3>
+            <div className="subtabs">
+              {([["all","subAll"],["protected","subProtected"],["claimable","subClaimable"],["final","subFinal"],["disputed","subDisputed"]] as const).map(([k,key]) => (
+                <button key={k} className={`subtab ${paySub === k ? "active" : ""}`} onClick={() => setPaySub(k)}>{t(key)}</button>
+              ))}
+            </div>
+            {payList.length === 0 ? (
+              <div className="empty-state">
+                <Wallet size={40} strokeWidth={1.2} />
+                <b>{t("emptyTitle")}</b>
+                <div className="muted" style={{ fontSize: 13, maxWidth: 380 }}>{t("emptyDesc")}</div>
+                <button className="secondary" onClick={copyMcp}>{t("emptyAction")}</button>
+              </div>
+            ) : (
             <div className="table-wrap">
               <table>
-                <thead><tr><th>{t("thId")}</th><th>{t("thAgent")}</th><th>{t("thAmount")}</th><th>{t("thCertStatus")}</th><th>{t("thActions")}</th></tr></thead>
+                <thead><tr><th>{t("thId")}</th><th>{t("thAgent")}</th><th>{t("thAmount")}</th><th>{t("thCertStatus")}</th><th>{t("thTimeUtc")}</th><th>{t("thActions")}</th></tr></thead>
                 <tbody>
-                  {queue.map(c => (
+                  {payList.map(c => (
                     <tr key={c.id}>
                       <td className="mono">{c.id}</td><td className="mono">{c.agent_id}</td>
                       <td><b>{fmtUsdc(c.amount_micro_usdc)}</b></td>
@@ -714,6 +830,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                         {tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}
                         <div style={{ marginTop: 6 }}><CertStepper c={c} /></div>
                       </td>
+                      <td className="mono">{c.created_at ? new Date(c.created_at * 1000).toLocaleString() : "-"}</td>
                       <td>
                         {c.status === "frozen" && <>
                           <button onClick={() => post(`/v1/parent/certificates/${c.id}/release`, { approve: true }, t("approve"))}>{t("approve")}</button>
@@ -723,12 +840,40 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                       </td>
                     </tr>
                   ))}
-                  {queue.length === 0 && <tr><td colSpan={5} className="muted">{t("emptyQueue")}</td></tr>}
                 </tbody>
               </table>
             </div>
+            )}
 
-            <div className="row" style={{ marginTop: 16 }}>
+          </>
+        )}
+
+        {/* ============ BALANCE ============ */}
+        {tab === "balance" && (
+          <>
+            <h2>{t("tabBalance")}</h2>
+            <div className="bal-grid">
+              <div className="bal-card">
+                <div className="cmp-title">{t("balLocked")}</div>
+                <div className="bal-num">${(lockedMicro / 1e6).toFixed(2)}</div>
+                <div className="bal-sub">{t("balTvlNote")}</div>
+                <div className="tvl-track"><div className="tvl-fill" style={{ width: `${Math.min(100, (lockedMicro / TVL_CAP_MICRO) * 100)}%` }} /></div>
+              </div>
+              <div className="bal-card">
+                <div className="cmp-title">{t("balWithdrawable")}</div>
+                <div className="bal-num">${(withdrawnMicro / 1e6).toFixed(2)}</div>
+                <div className="bal-sub">{t("balSettledTotal")}</div>
+              </div>
+            </div>
+            <BridgeCard />
+          </>
+        )}
+
+        {/* ============ SEARCH ============ */}
+        {tab === "search" && (
+          <>
+            <h2>{t("searchTitle")}</h2>
+<div className="row" style={{ marginTop: 16 }}>
               <input value={traceQ} onChange={e => setTraceQ(e.target.value)}
                 onKeyDown={e => e.key === "Enter" && searchTraces()}
                 placeholder={t("traceSearchPh")} style={{ width: 340, maxWidth: "100%" }} />
