@@ -14,3 +14,13 @@ out/
 video-tmp/
 demo-video-last-frame.png
 .dev.vars
+
+# local-only e2e/demo helpers (contain or reference local secrets)
+cdpfaucet/
+video-tmp-tx/
+contracts/e2e2.mjs
+contracts/settle-e2e.mjs
+contracts/complete.mjs
+contracts/retry-lock.mjs
+contracts/scripts/e2e-onchain.mjs
+apps/worker/test/tmp-onchain.mts

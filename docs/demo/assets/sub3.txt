@@ -1,0 +1,1 @@
+Prompt injection detected! Hash mismatch -> State Guard blocks settlement & protects funds.

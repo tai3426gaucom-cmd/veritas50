@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#0A0A0D;color:#F7F7F8;font-family:'Segoe UI',system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:60px 40px}
+h1{font-size:26px;color:#34d399;margin-bottom:6px}
+.sub{color:#8792A2;font-size:14px;margin-bottom:30px}
+pre{background:#141419;border:1px solid #262630;border-radius:14px;padding:28px 36px;font-size:15px;line-height:1.7;max-width:860px;width:100%;overflow:auto;font-family:Consolas,monospace}
+</style></head><body>
+<h1>Payment Cert — escrow_state: protected</h1><div class="sub">GET /v1/certificates/cert_60bd101901dd471482a5/verify — live Base Sepolia E2E</div>
+<pre></pre>
+<script>
+const d={"certificate_id": "cert_60bd101901dd471482a5", "status": "completed", "escrow_state": "protected", "escrow_seconds_remaining": 20222, "credit_tier": "standard", "agent_id": "agt_db6b95f18280449b9d65", "amount_micro_usdc": 500000, "currency": "USDC", "job_type": "light", "created_at": 1797421134, "completed_at": 1797421138, "settled_at": null, "trace_id": "trc_57b6845c3b72415b9dc5", "payload_hash": "96d6f7d4ee108baf4696ef3c8d6d4e7381fc932546bc822e75c53ec502986db0", "audit_log_hash": "5a0f600787a54b9c5fb4811058f17138ceb6463e6212a48310c404d299302e8c", "verified": true};
+document.querySelector('pre').textContent=JSON.stringify(d,null,2);
+</script></body></html>

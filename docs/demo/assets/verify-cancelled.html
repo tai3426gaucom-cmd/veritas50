@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#0A0A0D;color:#F7F7F8;font-family:'Segoe UI',system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:60px 40px}
+h1{font-size:26px;color:#f87171;margin-bottom:6px}
+.sub{color:#8792A2;font-size:14px;margin-bottom:30px}
+pre{background:#141419;border:1px solid #262630;border-radius:14px;padding:28px 36px;font-size:15px;line-height:1.7;max-width:860px;width:100%;overflow:auto;font-family:Consolas,monospace}
+</style></head><body>
+<h1>Payment Cert — CANCELLED by State Guard</h1><div class="sub">GET /v1/certificates/cert_6dc49bb8fe2141d4adde/verify — live Base Sepolia E2E</div>
+<pre></pre>
+<script>
+const d={"certificate_id": "cert_6dc49bb8fe2141d4adde", "status": "cancelled", "escrow_state": "cancelled", "escrow_seconds_remaining": null, "credit_tier": "standard", "agent_id": "agt_db6b95f18280449b9d65", "amount_micro_usdc": 1000000, "currency": "USDC", "job_type": "light", "created_at": 1797420969, "completed_at": null, "settled_at": null, "trace_id": "trc_b363aee928e949fcbec3", "payload_hash": "ec7e91655209ab39a8ab37a21963984c296d18b25103dfcd540be22a4fe68060", "audit_log_hash": "4d34200ef2c92afdcd68dc0f8b2cd18c24697049a97ac8b38d396d3e3fd3adf5", "verified": true};
+document.querySelector('pre').textContent=JSON.stringify(d,null,2);
+</script></body></html>

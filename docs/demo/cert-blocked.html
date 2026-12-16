@@ -1,0 +1,22 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#0A0A0D;color:#F7F7F8;font-family:Inter,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.card{background:#141419;border:1px solid #262630;border-radius:16px;padding:36px 44px;width:760px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:#8792A2;font-size:13px}
+.row{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px solid #262630;font-size:14px}
+.row:last-child{border:none}.k{color:#8792A2}.v{font-family:Consolas,monospace;font-variant-numeric:tabular-nums}
+.badge{display:inline-block;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700}
+.bad{background:rgba(239,68,68,.15);color:#f87171}.safe{background:rgba(16,185,129,.15);color:#34d399}
+.amt{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums}
+pre{background:#0A0A0D;border:1px solid #262630;border-radius:10px;padding:14px;font-size:11.5px;color:#f87171;overflow:auto}
+.note{margin-top:16px;padding:12px 16px;border:1px solid rgba(16,185,129,.35);border-radius:10px;background:rgba(16,185,129,.08);font-size:13px;color:#6ee7b7}
+</style></head><body><div class="card">
+<h1>Payment Certificate <span class="badge bad">BLOCKED</span></h1>
+<div class="sub">cert_6dc49bb8fe2141d4adde — instruction hash mismatch detected</div>
+<div style="margin:20px 0"><div class="k" style="font-size:12px">AMOUNT SAFELY HELD IN ESCROW</div><div class="amt">1.0 USDC</div></div>
+<div class="row"><span class="k">certificate_id</span><span class="v">cert_6dc49bb8fe2141d4adde</span></div>
+<div class="row"><span class="k">status</span><span class="v">cancelled</span></div>
+<div class="row"><span class="k">escrow_state</span><span class="v">cancelled</span></div>
+<div class="row"><span class="k">audit_log_hash</span><span class="v">4d34200ef2c9…</span></div>
+<pre>{"error":"audit failed: instruction hash mismatch","certificate_id":"cert_6dc49bb8fe2141d4adde"}</pre>
+<div class="note">State Guard: settlement blocked automatically. Funds remain non-custodial inside VeritasEscrow — refundable to payer after deadline.</div>
+</div></body></html>
