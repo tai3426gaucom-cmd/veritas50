@@ -37,10 +37,10 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
   const certId = (n: number) => ethers.keccak256(ethers.toUtf8Bytes(`cert-${n}`));
   const deadline = () => BigInt(Math.floor(Date.now() / 1000) + 7 * 86400);
   const register = (n: number, amount = 100n * MICRO, feeBps = 0, who: any = owner) =>
-    escrow.connect(who).registerCertificate(certId(n), payer.address, payeeA.address, amount, feeBps, deadline());
+    escrow.connect(who).registerCertificate(certId(n), payer.address, payeeA.address, amount, feeBps, deadline(), ethers.ZeroAddress, 0);
 
   it("registers certificates owner-only with immutable params", async () => {
-    await expect(escrow.connect(stranger).registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, deadline()))
+    await expect(escrow.connect(stranger).registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, deadline(), ethers.ZeroAddress, 0))
       .to.be.revertedWithCustomError(escrow, "NotOwner");
     await register(1);
     const c = await escrow.certificates(certId(1));
@@ -54,17 +54,17 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
   });
 
   it("rejects feeBps other than 0, 80 (0.8%) or 1500 (15%)", async () => {
-    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 800, deadline()))
+    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 800, deadline(), ethers.ZeroAddress, 0))
       .to.be.revertedWithCustomError(escrow, "BadFeeBps");
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline(), ethers.ZeroAddress, 0);
     expect((await escrow.certificates(certId(1))).feeBps).to.equal(80);
-    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 100n * MICRO, 1500, deadline(), ethers.ZeroAddress, 0);
     expect((await escrow.certificates(certId(2))).feeBps).to.equal(1500);
   });
 
   it("settles with 0.8% platform fee: fee→feeRecipient, net→payee", async () => {
     await escrow.fund(100n * MICRO);
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline(), ethers.ZeroAddress, 0);
     const { v, r, s } = oracleSig(certId(1), ACT_SETTLE);
     await escrow.approveCertificate(certId(1), ACT_SETTLE, v, r, s);
     await escrow.batchSettle([certId(1)]);
@@ -74,7 +74,7 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
 
   it("slash on a 0.8%-fee cert still charges the full 15% audit fee", async () => {
     await escrow.fund(100n * MICRO);
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline());
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 80, deadline(), ethers.ZeroAddress, 0);
     const { v, r, s } = oracleSig(certId(1), ACT_SLASH);
     await escrow.approveCertificate(certId(1), ACT_SLASH, v, r, s);
     await escrow.slashCertificate(certId(1));
@@ -101,8 +101,8 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
 
   it("settles oracle-approved certs: fee→feeRecipient, net→payee", async () => {
     await escrow.fund(115n * MICRO);
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
-    await escrow.registerCertificate(certId(2), payer.address, payeeB.address, 15n * MICRO, 0, deadline());
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline(), ethers.ZeroAddress, 0);
+    await escrow.registerCertificate(certId(2), payer.address, payeeB.address, 15n * MICRO, 0, deadline(), ethers.ZeroAddress, 0);
 
     for (const id of [certId(1), certId(2)]) {
       const { v, r, s } = oracleSig(id, ACT_SETTLE);
@@ -122,7 +122,7 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
 
   it("slash: confirmed fraud refunds payer minus 15% audit fee", async () => {
     await escrow.fund(100n * MICRO);
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline());
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 1500, deadline(), ethers.ZeroAddress, 0);
     const { v, r, s } = oracleSig(certId(1), ACT_SLASH);
     await escrow.approveCertificate(certId(1), ACT_SLASH, v, r, s);
     await escrow.slashCertificate(certId(1));
@@ -136,7 +136,7 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
   it("void: permissionless auto-refund to payer after deadline", async () => {
     await escrow.fund(100n * MICRO);
     // deadline = now + 5s (hardhat mines +1s blocks; keep margin)
-    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5));
+    await escrow.registerCertificate(certId(1), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5), ethers.ZeroAddress, 0);
     await time.increase(10);
     // anyone (stranger) can trigger the automatic refund — no admin needed
     await escrow.connect(stranger).voidCertificate(certId(1), 27, ethers.ZeroHash, ethers.ZeroHash);
@@ -179,11 +179,11 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
 
   it("safety caps: maxTxAmount enforced at registration, adjustable by owner", async () => {
     await escrow.setLimits(5n * MICRO, 0); // cap 5 USDC/tx
-    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 6n * MICRO, 0, deadline()))
+    await expect(escrow.registerCertificate(certId(1), payer.address, payeeA.address, 6n * MICRO, 0, deadline(), ethers.ZeroAddress, 0))
       .to.be.revertedWithCustomError(escrow, "ExceedsMaxTxAmount");
-    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 5n * MICRO, 0, deadline());
+    await escrow.registerCertificate(certId(2), payer.address, payeeA.address, 5n * MICRO, 0, deadline(), ethers.ZeroAddress, 0);
     await escrow.setLimits(10n * MICRO, 0); // owner can raise the cap
-    await escrow.registerCertificate(certId(3), payer.address, payeeA.address, 6n * MICRO, 0, deadline());
+    await escrow.registerCertificate(certId(3), payer.address, payeeA.address, 6n * MICRO, 0, deadline(), ethers.ZeroAddress, 0);
   });
 
   it("safety caps: maxTvlCap enforced at fund, non-owner cannot change", async () => {
@@ -238,7 +238,7 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
   // ---------- v3: payer-funded lockCertificate (real escrow) ----------
 
   const lock = (n: number, amount = 100n * MICRO, feeBps = 80, who: any = payer, payerAddr: any = payer) =>
-    escrow.connect(who).lockCertificate(certId(n), payerAddr.address, payeeA.address, amount, feeBps, deadline());
+    escrow.connect(who).lockCertificate(certId(n), payerAddr.address, payeeA.address, amount, feeBps, deadline(), ethers.ZeroAddress, 0);
 
   it("lockCertificate: payer locks own USDC → cert registered + funds held", async () => {
     await usdc.mint(payer.address, 200n * MICRO);
@@ -302,7 +302,7 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
     await usdc.mint(payer.address, 100n * MICRO);
     await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
     // lock with near deadline
-    await escrow.connect(payer).lockCertificate(certId(7), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5));
+    await escrow.connect(payer).lockCertificate(certId(7), payer.address, payeeA.address, 100n * MICRO, 0, BigInt((await time.latest()) + 5), ethers.ZeroAddress, 0);
     await time.increase(10);
     await escrow.connect(stranger).voidCertificate(certId(7), 27, ethers.ZeroHash, ethers.ZeroHash);
     expect(await usdc.balanceOf(payer.address)).to.equal(100n * MICRO);
@@ -316,4 +316,43 @@ describe("VeritasEscrow v2 (oracle-gated, non-custodial)", () => {
       .to.be.revertedWithCustomError(escrow, "ZeroAddress");
     expect(await usdc.balanceOf(await escrow.getAddress())).to.equal(50n * MICRO);
   });
+
+  it("integrator fee: settle splits platform + partner + payee (non-custodial)", async () => {
+    const integrator = await ethers.provider.getSigner(4);
+    const integBefore = await usdc.balanceOf(integrator.address);
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    // 100 USDC, platform 0.8% (80bps) + integrator 5% (500bps cap) → payee 94.2
+    await escrow.connect(payer).lockCertificate(
+      certId(90), payer.address, payeeA.address, 100n * MICRO, 80,
+      deadline(), integrator.address, 500);
+    const { v, r, s } = oracleSig(certId(90), ACT_SETTLE);
+    await escrow.approveCertificate(certId(90), ACT_SETTLE, v, r, s);
+    await escrow.batchSettle([certId(90)]);
+    expect(await usdc.balanceOf(integrator.address)).to.equal(integBefore + 5n * MICRO);
+    expect(await usdc.balanceOf(payeeA.address)).to.equal(94_200_000n);
+    expect(await usdc.balanceOf(feeRecipient.address)).to.equal(800_000n);
+  });
+
+  it("integrator fee: cap 500bps enforced, zero bps = backward compatible", async () => {
+    await usdc.mint(payer.address, 100n * MICRO);
+    await usdc.connect(payer).approve(await escrow.getAddress(), ethers.MaxUint256);
+    const integrator = await ethers.provider.getSigner(4);
+    await expect(escrow.connect(payer).lockCertificate(
+      certId(91), payer.address, payeeA.address, 100n * MICRO, 0,
+      deadline(), integrator.address, 501))
+      .to.be.revertedWithCustomError(escrow, "BadIntegratorFee");
+    await expect(escrow.connect(payer).lockCertificate(
+      certId(92), payer.address, payeeA.address, 100n * MICRO, 0,
+      deadline(), ethers.ZeroAddress, 100))
+      .to.be.revertedWithCustomError(escrow, "ZeroAddress");
+    // feeBps=0 + integratorFeeBps=0 → no integrator recorded
+    await escrow.connect(payer).lockCertificate(
+      certId(93), payer.address, payeeA.address, 100n * MICRO, 0,
+      deadline(), integrator.address, 0);
+    const c = await escrow.certificates(certId(93));
+    expect(c.integrator).to.equal(ethers.ZeroAddress);
+    expect(c.integratorFeeBps).to.equal(0);
+  });
+
 });

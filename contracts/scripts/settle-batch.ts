@@ -99,6 +99,8 @@ interface ChainQueueCert {
   job_type: string;
   strict_audit: number;
   state_guard?: number;
+  integrator_fee_bps?: number;
+  integrator_wallet?: string | null;
   trace_id: string | null;
   payee_norm: string | null;
   payee_wallet_address: string | null;
@@ -239,8 +241,11 @@ async function main() {
   const toRegister = settleList.filter((p) => !p.registered);
   console.log(`registerCertificate: ${toRegister.length} advance cert(s) to register (payer=${deployer.address}, deadline=+${CERT_DEADLINE_SEC}s)`);
   for (const p of toRegister) {
-    if (DRY_RUN) { console.log(`  DRY_RUN register ${p.cert.id} → payee ${p.payee} amount ${p.amount} feeBps ${p.feeBps}`); continue; }
-    const tx = await escrow.registerCertificate(p.certId, deployer.address, p.payee, p.amount, p.feeBps, deadline);
+    if (DRY_RUN) { console.log(`  DRY_RUN register ${p.cert.id} → payee ${p.payee} amount ${p.amount} feeBps ${p.feeBps} integBps ${p.cert.integrator_fee_bps ?? 0}`); continue; }
+    const integBps = p.cert.integrator_fee_bps ?? 0;
+    const integWallet = integBps > 0 && p.cert.integrator_wallet
+      ? p.cert.integrator_wallet : ethers.ZeroAddress;
+    const tx = await escrow.registerCertificate(p.certId, deployer.address, p.payee, p.amount, p.feeBps, deadline, integWallet, integBps);
     await tx.wait();
     console.log(`  registered ${p.cert.id} tx ${tx.hash}`);
   }
