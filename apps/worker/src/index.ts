@@ -74,6 +74,9 @@ interface CertRow {
   onchain_lock_tx?: string | null;
   onchain_locked_at?: number | null;
   state_guard?: number | null;
+  dispute_until?: number | null;
+  integrator_fee_bps?: number | null;
+  integrator_wallet?: string | null;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -437,6 +440,7 @@ async function sweepExpired(db: D1Database, webhookUrl?: string) {
 const PENDING_REVIEW_TTL_SEC = 24 * 3600;
 // On-chain escrow (v3): payer locks USDC via lockCertificate() within this
 // window after requesting a certificate; the contract deadline is 30 days.
+const DISPUTE_WINDOW_SEC = 48 * 3600; // buyer dispute cutoff: claimable 6h→48h, final after
 const LOCK_DEADLINE_SEC = 30 * 24 * 3600;
 const LOCK_CHAIN_ID = 84532; // Base Sepolia (testnet) — mainnet requires legal review
 const PLATFORM_FEE_BPS = PAYMENT_FEE_BPS; // 80 bps — matches contract feeBps enum
@@ -802,7 +806,7 @@ app.post("/v1/payments/request", async (c) => {
   const agent = await authenticate(c);
   if (agent instanceof Response) return agent;
   await sweepExpired(db, c.env.ALERT_WEBHOOK_URL); // lazy SLA sweep (no setInterval on Workers)
-  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key, payer_address, state_guard } = await c.req.json().catch(() => ({}));
+  const { amount_micro_usdc, job_type, payee, memo, parent_instruction_hash, guarantee, request_key, payer_address, state_guard, integrator_fee_bps, integrator_wallet } = await c.req.json().catch(() => ({}));
   if (!Number.isInteger(amount_micro_usdc) || amount_micro_usdc <= 0)
     return c.json({ error: "amount_micro_usdc (positive integer) required" }, 400);
   // Per-certificate cap must stay <= the escrow contract's maxTxAmount —
@@ -916,6 +920,19 @@ app.post("/v1/payments/request", async (c) => {
   const certId = newId("cert");
   const traceId = newId("trc");
   // awaiting_lock (on-chain mode): cert exists but funds are NOT yet secured —
+  // Partner integrator fee: optional surcharge (<=500bps = 5%) paid to the
+  // partner wallet on settlement — recorded immutably on the cert.
+  let integBps = 0;
+  let integWallet: string | null = null;
+  if (integrator_fee_bps !== undefined && integrator_fee_bps !== null && integrator_fee_bps !== 0) {
+    if (!Number.isInteger(integrator_fee_bps) || integrator_fee_bps < 0 || integrator_fee_bps > 500)
+      return c.json({ error: "integrator_fee_bps must be an integer 0..500 (max 5%)" }, 400);
+    if (typeof integrator_wallet !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(integrator_wallet))
+      return c.json({ error: "integrator_wallet (0x… address) required when integrator_fee_bps > 0" }, 400);
+    integBps = integrator_fee_bps;
+    integWallet = integrator_wallet.toLowerCase();
+  }
+
   // it becomes 'issued' only after POST /v1/payments/:id/lock verifies the
   // payer's lockCertificate tx on-chain.
   const status = onchainMode ? "awaiting_lock" : anomalyFlag ? "pending_review" : "issued";
@@ -932,13 +949,13 @@ app.post("/v1/payments/request", async (c) => {
      (id, agent_id, parent_id, amount_micro_usdc, currency, job_type, status,
       sla_deadline, parent_instruction_hash, payload_hash, score_at_issue, guarantee,
       payment_fee_micro_usdc, strict_audit, trace_id, payee_norm, request_key, settle_after, created_at,
-      payer_address, payee_address, state_guard)
-     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      payer_address, payee_address, state_guard, dispute_until, integrator_fee_bps, integrator_wallet)
+     VALUES (?, ?, ?, ?, 'USDC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(certId, agent.id, agent.parent_id, amount_micro_usdc, job_type, status,
     deadline, instructionHash, payloadHash, agent.score, wantsGuarantee ? 1 : 0,
     feeMicro, 0, traceId, payeeNorm, request_key ?? null,
     (anomalyFlag || onchainMode) ? null : t + 6 * 3600, t,
-    payerAddr, payeeAddr, wantsStateGuard ? 1 : 0).run();
+    payerAddr, payeeAddr, wantsStateGuard ? 1 : 0, t + DISPUTE_WINDOW_SEC, integBps, integWallet).run();
 
   // ---- grace-period credit: unsettled completed certs' available value can
   // back new payment requests without waiting 6h. Allocations record the draw
@@ -1127,6 +1144,8 @@ app.post("/v1/payments/request", async (c) => {
         payee: payeeAddr,
         amount_micro_usdc,
         fee_bps: wantsStateGuard ? 120 : PLATFORM_FEE_BPS,
+        integrator: integWallet,
+        integrator_fee_bps: integBps,
         deadline: lockDeadline,
         instructions: "approve USDC to escrow, then call POST /v1/payments/:id/lock with {tx_hash} after your lockCertificate tx",
       },
@@ -1140,6 +1159,9 @@ app.post("/v1/payments/request", async (c) => {
     payment_fee_micro_usdc: feeMicro,
     platform_fee_bps: feeBps,
     state_guard: wantsStateGuard,
+    integrator_fee_bps: integBps,
+    integrator_wallet: integWallet,
+    dispute_until: t + DISPUTE_WINDOW_SEC,
     trace_id: traceId,
     strict_audit: false,
   }, 201);
@@ -1168,6 +1190,8 @@ app.post("/v1/payments/:id/lock", async (c) => {
     payer: cert.payer_address ?? "",
     payee: cert.payee_address ?? "",
     amountMicro: cert.amount_micro_usdc,
+    integrator: cert.integrator_wallet ?? null,
+    integratorFeeBps: cert.integrator_fee_bps ?? 0,
   });
   if (!ok)
     return c.json({ error: "on-chain lock verification failed (tx not found, failed, or params mismatch)" }, 422);
@@ -1274,6 +1298,11 @@ app.post("/v1/payments/:id/dispute", async (c) => {
     if (cert.agent_id !== agent.id && cert.parent_id !== agent.id)
       return c.json({ error: "certificate not found" }, 404);
   }
+
+  // Variable escrow window: disputes are only accepted during the claimable
+  // window — 0-6h absolute protection, 6-48h claimable+disputable, final after 48h.
+  if (cert.dispute_until != null && nowSec() > cert.dispute_until)
+    return c.json({ error: "dispute window closed (48h escrow window elapsed)", escrow_state: "final" }, 410);
 
   // Grace-window stop: issued certs freeze, completed certs reject — both are
   // excluded from settlement. Child certs funded by this cert's value cascade.
@@ -1441,8 +1470,25 @@ app.get("/v1/certificates/:id/verify", async (c) => {
   if (!cert) return c.json({ error: "certificate not found" }, 404);
   const lastLog = await c.env.DB.prepare("SELECT hash FROM audit_logs WHERE ref_id = ? ORDER BY seq DESC LIMIT 1")
     .bind(cert.id).first<{ hash: string }>();
+  // Escrow window state: awaiting_lock → issued/protected (0-6h) →
+  // completed claimable (6-48h, disputable) → final (>48h, undisputable).
+  const t = nowSec();
+  let escrowState = cert.status;
+  if (cert.status === "awaiting_lock") escrowState = "awaiting_lock";
+  else if ((cert.status === "issued" || cert.status === "frozen") && cert.settle_after && t < cert.settle_after) escrowState = "protected";
+  else if (cert.status === "completed" && cert.settled_at === null) {
+    if (cert.settle_after && t < cert.settle_after) escrowState = "protected";
+    else if (cert.dispute_until && t < cert.dispute_until) escrowState = "claimable";
+    else escrowState = "final";
+  } else if (cert.settled_at !== null) escrowState = "settled";
+  const escrowRemaining =
+    escrowState === "protected" && cert.settle_after ? cert.settle_after - t :
+    escrowState === "claimable" && cert.dispute_until ? cert.dispute_until - t : null;
   return c.json({
     certificate_id: cert.id, status: cert.status,
+    escrow_state: escrowState,
+    escrow_seconds_remaining: escrowRemaining !== null && escrowRemaining > 0 ? escrowRemaining : null,
+    credit_tier: tierOf(cert.score_at_issue),
     agent_id: cert.agent_id, amount_micro_usdc: cert.amount_micro_usdc,
     currency: cert.currency, job_type: cert.job_type,
     created_at: cert.created_at, completed_at: cert.completed_at, settled_at: cert.settled_at,

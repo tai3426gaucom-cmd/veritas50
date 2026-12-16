@@ -10,11 +10,13 @@ export function certIdBytes32(certId: string): string {
 
 export interface ChainCert {
   payer: string; payee: string; amountMicroUsdc: bigint;
-  feeBps: number; deadline: bigint; settled: boolean; voided: boolean;
+  feeBps: number; deadline: bigint;
+  integrator: string; integratorFeeBps: number;
+  settled: boolean; voided: boolean;
 }
 
 const ESCROW_ABI_CERT =
-  "certificates(bytes32)"; // returns tuple (address,address,uint256,uint16,uint64,bool,bool)
+  "certificates(bytes32)"; // returns tuple (address,address,uint256,uint16,uint64,address,uint16,bool,bool)
 
 async function rpc(rpcUrl: string, method: string, params: unknown[]) {
   const res = await fetch(rpcUrl, {
@@ -48,7 +50,7 @@ export async function readChainCert(
   const out = await rpc(rpcUrl, "eth_call", [
     { to: escrow, data }, "latest",
   ]) as string;
-  if (!out || out === "0x" || out.length < 2 + 64 * 7) return null;
+  if (!out || out === "0x" || out.length < 2 + 64 * 9) return null;
   const h = out.slice(2);
   const payer = addr("0x" + h.slice(0, 64));
   const payee = addr("0x" + h.slice(64, 128));
@@ -58,8 +60,10 @@ export async function readChainCert(
     amountMicroUsdc: word("0x" + h.slice(128, 192)),
     feeBps: Number(word("0x" + h.slice(192, 256))),
     deadline: word("0x" + h.slice(256, 320)),
-    settled: word("0x" + h.slice(320, 384)) === 1n,
-    voided: word("0x" + h.slice(384, 448)) === 1n,
+    integrator: addr("0x" + h.slice(320, 384)),
+    integratorFeeBps: Number(word("0x" + h.slice(384, 448))),
+    settled: word("0x" + h.slice(448, 512)) === 1n,
+    voided: word("0x" + h.slice(512, 576)) === 1n,
   };
 }
 
@@ -75,7 +79,8 @@ export async function txSucceeded(rpcUrl: string, txHash: string, escrow: string
  *  Certificate matches payer/payee/amount exactly. */
 export async function verifyOnchainLock(
   env: { BASE_RPC_URL?: string; ESCROW_ADDRESS?: string },
-  args: { txHash: string; certId: string; payer: string; payee: string; amountMicro: number },
+  args: { txHash: string; certId: string; payer: string; payee: string; amountMicro: number;
+    integrator?: string | null; integratorFeeBps?: number },
 ): Promise<boolean> {
   const url = env.BASE_RPC_URL ?? "https://sepolia.base.org";
   const escrow = env.ESCROW_ADDRESS;
@@ -84,8 +89,14 @@ export async function verifyOnchainLock(
   const cert = await readChainCert(url, escrow, args.certId);
   if (!cert) return false;
   const amt = BigInt(args.amountMicro);
-  return cert.payer.toLowerCase() === args.payer.toLowerCase()
+  if (!(cert.payer.toLowerCase() === args.payer.toLowerCase()
     && cert.payee.toLowerCase() === args.payee.toLowerCase()
     && cert.amountMicroUsdc === amt
-    && !cert.settled && !cert.voided;
+    && !cert.settled && !cert.voided)) return false;
+  // Partner fee must match what was committed at request time (0 = none).
+  const wantBps = args.integratorFeeBps ?? 0;
+  if (cert.integratorFeeBps !== wantBps) return false;
+  if (wantBps > 0 && args.integrator
+      && cert.integrator.toLowerCase() !== args.integrator.toLowerCase()) return false;
+  return true;
 }

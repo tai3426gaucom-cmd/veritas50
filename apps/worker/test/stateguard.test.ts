@@ -74,7 +74,7 @@ test("state_guard: request with state_guard=true → 120bps fee recorded", async
   assert.equal(j.payment_fee_micro_usdc, 12_000); // 1.2% of 1 USDC
   const certInsert = inserts.find(i => i.sql.includes("INSERT INTO certificates"));
   assert.ok(certInsert);
-  assert.equal(certInsert!.args[certInsert!.args.length - 1], 1); // state_guard column = 1
+  assert.equal(certInsert!.args[certInsert!.args.length - 4], 1); // state_guard column = 1 (3 cols appended after)
 });
 
 test("state_guard: lock fee_bps is 120 for guarded certs", async () => {

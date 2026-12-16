@@ -37,6 +37,7 @@ contract VeritasEscrow {
     // ---- constants ----
     uint16 public constant SPECIAL_FEE_BPS = 1500;   // 15% — confirmed-fraud audit fee
     uint16 public constant PLATFORM_FEE_BPS = 80;    // 0.8% — standard platform fee on settlement
+    uint16 public constant INTEGRATOR_FEE_CAP = 500; // partner surcharge cap: 5%
     uint16 public constant STATE_GUARD_FEE_BPS = 120; // 1.2% — platform fee + State Guard option (0.4%)
     uint256 public constant BPS = 10_000;
     // Safety caps (owner-adjustable for ops/multisig; defaults sized for testnet)
@@ -53,6 +54,8 @@ contract VeritasEscrow {
         uint256 amountMicroUsdc;  // 1 USDC = 1e6 base units
         uint16 feeBps;            // 0 or SPECIAL_FEE_BPS — immutable
         uint64 deadline;          // after this, ANYONE may void → refund payer
+        address integrator;       // partner fee recipient (zero = none)
+        uint16 integratorFeeBps;  // partner surcharge bps, <= INTEGRATOR_FEE_CAP
         bool settled;
         bool voided;
     }
@@ -95,6 +98,7 @@ contract VeritasEscrow {
     error DeadlineInPast();
     error BadAction();
     error BadFeeBps(uint16 feeBps);
+    error BadIntegratorFee();
     error ExceedsMaxTxAmount(uint256 amount, uint256 cap);
     error ExceedsTvlCap(uint256 balanceAfter, uint256 cap);
     error LengthMismatch();
@@ -144,7 +148,9 @@ contract VeritasEscrow {
         address payee,
         uint256 amountMicroUsdc,
         uint16 feeBps,
-        uint64 deadline
+        uint64 deadline,
+        address integrator,
+        uint16 integratorFeeBps
     ) external onlyOwner {
         if (payer == address(0) || payee == address(0)) revert ZeroAddress();
         if (amountMicroUsdc == 0) revert ZeroAmount();
@@ -155,9 +161,14 @@ contract VeritasEscrow {
             revert BadFeeBps(feeBps);
         if (deadline <= block.timestamp) revert DeadlineInPast();
         if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);
+        if (integratorFeeBps > INTEGRATOR_FEE_CAP) revert BadIntegratorFee();
+        if (integratorFeeBps > 0 && integrator == address(0)) revert ZeroAddress();
         certificates[certId] = Certificate({
             payer: payer, payee: payee, amountMicroUsdc: amountMicroUsdc,
-            feeBps: feeBps, deadline: deadline, settled: false, voided: false
+            feeBps: feeBps, deadline: deadline,
+            integrator: integratorFeeBps > 0 ? integrator : address(0),
+            integratorFeeBps: integratorFeeBps,
+            settled: false, voided: false
         });
         emit CertificateRegistered(certId, payer, payee, amountMicroUsdc, feeBps, deadline);
     }
@@ -175,7 +186,9 @@ contract VeritasEscrow {
         address payee,
         uint256 amountMicroUsdc,
         uint16 feeBps,
-        uint64 deadline
+        uint64 deadline,
+        address integrator,
+        uint16 integratorFeeBps
     ) external nonReentrant {
         if (msg.sender != payer) revert NotPayer();
         if (payer == address(0) || payee == address(0)) revert ZeroAddress();
@@ -185,13 +198,18 @@ contract VeritasEscrow {
             revert BadFeeBps(feeBps);
         if (deadline <= block.timestamp) revert DeadlineInPast();
         if (certificates[certId].payee != address(0)) revert AlreadyRegistered(certId);
+        if (integratorFeeBps > INTEGRATOR_FEE_CAP) revert BadIntegratorFee();
+        if (integratorFeeBps > 0 && integrator == address(0)) revert ZeroAddress();
         uint256 balanceAfter = usdc.balanceOf(address(this)) + amountMicroUsdc;
         if (balanceAfter > maxTvlCap) revert ExceedsTvlCap(balanceAfter, maxTvlCap);
         bool ok = usdc.transferFrom(payer, address(this), amountMicroUsdc);
         if (!ok) revert LockTransferFailed();
         certificates[certId] = Certificate({
             payer: payer, payee: payee, amountMicroUsdc: amountMicroUsdc,
-            feeBps: feeBps, deadline: deadline, settled: false, voided: false
+            feeBps: feeBps, deadline: deadline,
+            integrator: integratorFeeBps > 0 ? integrator : address(0),
+            integratorFeeBps: integratorFeeBps,
+            settled: false, voided: false
         });
         emit CertificateRegistered(certId, payer, payee, amountMicroUsdc, feeBps, deadline);
         emit FundsLocked(certId, payer, amountMicroUsdc);
@@ -252,9 +270,11 @@ contract VeritasEscrow {
         for (uint256 i = 0; i < certIds.length; i++) {
             Certificate storage c = certificates[certIds[i]];
             uint256 fee = (c.amountMicroUsdc * c.feeBps) / BPS;
-            uint256 net = c.amountMicroUsdc - fee;
+            uint256 iFee = (c.amountMicroUsdc * c.integratorFeeBps) / BPS;
+            uint256 net = c.amountMicroUsdc - fee - iFee;
             c.settled = true;
             if (fee > 0) require(usdc.transfer(feeRecipient, fee), "fee transfer failed");
+            if (iFee > 0) require(usdc.transfer(c.integrator, iFee), "integrator transfer failed");
             if (net > 0) require(usdc.transfer(c.payee, net), "USDC transfer failed");
             emit Settled(certIds[i], c.payee, net, fee);
         }
