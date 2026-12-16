@@ -171,6 +171,7 @@ export default function Dashboard() {
 
   const get = useCallback(async (path: string) => {
     const r = await fetch(API + path, { headers: headers() });
+    if (!r.ok) throw new Error(`${path} → HTTP ${r.status}`);
     return r.json();
   }, [headers]);
 
