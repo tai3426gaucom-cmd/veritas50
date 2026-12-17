@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { OPENAPI_JSON, OPENAPI_YAML } from "./openapi-doc";
 import { certIdBytes32, readChainCert, txSucceeded, verifyOnchainLock } from "./onchain";
 import {
   sha256Hex, hmacHex, randomSecret, newId, verifySignature,
@@ -722,6 +723,29 @@ app.get("/v1/agents/:id/score", async (c) => {
   });
 });
 
+// ---------- public API documentation (no auth — for reviewers & integrators) ----------
+
+app.get("/openapi.yaml", (c) =>
+  c.body(OPENAPI_YAML, 200, { "content-type": "text/yaml; charset=utf-8" })
+);
+
+app.get("/v1/openapi.json", (c) => c.json(OPENAPI_JSON));
+
+app.get("/docs", (c) =>
+  c.html(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Veritas50 API — Documentation</title>
+</head>
+<body>
+<script id="api-reference" data-url="/openapi.yaml"></script>
+<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+</body>
+</html>`)
+);
+
 // ---------- public aggregate stats (no auth — status page / grant reviewers) ----------
 // Returns ONLY platform-wide aggregates: volumes, counts, rates, daily
 // series. No certificate IDs, agent IDs, payee addresses, or log payloads
@@ -793,8 +817,18 @@ app.get("/v1/public/overview", async (c) => {
   const settledCount = certs.filter(x => !!x.settled_at).length;
   const chain = await verifyChain(db);
 
+  const basescan = "https://sepolia.basescan.org";
   const body = {
     generated_at_utc: new Date(now * 1000).toISOString(),
+    contracts: {
+      chain: "base-sepolia",
+      chain_id: LOCK_CHAIN_ID,
+      escrow: c.env.ESCROW_ADDRESS ?? null,
+      usdc: c.env.USDC_ADDRESS ?? null,
+      explorer: basescan,
+      escrow_url: c.env.ESCROW_ADDRESS ? `${basescan}/address/${c.env.ESCROW_ADDRESS}` : null,
+      usdc_url: c.env.USDC_ADDRESS ? `${basescan}/token/${c.env.USDC_ADDRESS}` : null,
+    },
     periods, tvl: { locked_micro: lockedMicro, withdrawn_micro: withdrawnMicro, cap_micro: 100_000_000 },
     agents: { total: agentsTotal, verified: agentRow?.verified ?? 0 },
     status_counts: statusCounts, settled_count: settledCount, series, chain,

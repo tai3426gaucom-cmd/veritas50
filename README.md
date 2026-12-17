@@ -164,7 +164,12 @@ stdio トランスポートの MCP サーバー。ツール13個（登録/証明
 
 `VeritasEscrow.sol`: 監査クリア済み証明書の登録 → USDCバッチ一括清算。**Base / Base Sepolia ネットワーク設定済み**（chainId 8453 / 84532、BaseScan検証設定含む）。Base公式USDCを想定（Base: `0x8335...2913` / Base Sepolia: `0x036C...CF7e`、6 decimals = micro-USDC単位と一致）。異常証明書には30〜50%（3000–5000bps）の特別監査手数料を徴収し保証プールへ積立、`payoutFromPool` で認定損失を補填。`scripts/deploy.ts` でデプロイ可能。`MockUSDC` と5つのテストを同梱。
 
-**🧪 Base Sepolia デプロイ済み**: [`0xBF213D428b18B61CE970771959B6DA64b08E85A6`](https://sepolia.basescan.org/address/0xBF213D428b18B61CE970771959B6DA64b08E85A6)（deployer: `0x676594D2eAabA6CdB16A1567a898903b564eb72C`、テスト専用・公開アドレス。USDC=`0x036CbD...CF7e`）
+**🧪 Base Sepolia デプロイ済み（現行 v3 実エスクロー）**: [`0x9eE3D6A6c75318D1dE1870BcDCfa161393A29b8D`](https://sepolia.basescan.org/address/0x9eE3D6A6c75318D1dE1870BcDCfa161393A29b8D)（USDC=[`0x036CbD53842c5426634e7929541eC2318f3dCF7e`](https://sepolia.basescan.org/token/0x036CbD53842c5426634e7929541eC2318f3dCF7e)、chainId 84532、公開アドレス。旧デプロイ `0xBF21...85A6` は v1/v2 用）
+
+**📚 API ドキュメント（認証不要・ブラウザでそのまま閲覧可）**:
+- 対話型ドキュメント: **https://api.veritas50.dev/docs** （Scalar UI）
+- OpenAPI YAML: **https://api.veritas50.dev/openapi.yaml** / JSON: **https://api.veritas50.dev/v1/openapi.json**
+- ソース: `docs/openapi.yaml`（変更時は `node scripts/sync-openapi.mjs` で Worker 同梱版を再生成）
 
 #### v3 実エスクロー（payer-funded lock, `ONCHAIN_ESCROW=1`）
 
@@ -239,12 +244,22 @@ Variables（任意）: `SETTLE_NETWORK`（`baseSepolia`/`base`）、`STRICT_AUDI
 
 ## API 概要
 
+> **全エンドポイントの正式仕様は https://api.veritas50.dev/docs （OpenAPI 3.0）を参照。** 以下は主要フローの抜粋。
+>
+> 認証不要の公開エンドポイント: `GET /health`、`GET /v1/public/overview`（プラットフォーム集計＋コントラクトアドレス/BaseScanリンク）、`GET /v1/certificates/:id/verify`（証明書の公開検証：status/escrow_state/credit_tier）、`GET /v1/agents/:id/score`（公開ランク）、`GET /v1/payments/:id`。
+>
+> 決済フロー（`ONCHAIN_ESCROW=1`）: `POST /v1/payments/request` → `awaiting_lock` → USDC approve + `lockCertificate()` → `POST /v1/payments/:id/lock`（tx検証）→ `issued` → `POST /v1/payments/:id/complete` → `completed` → 6–48hウィンドウ後に `batchSettle` で3者自動分配。`POST /v1/payments/:id/dispute` はウィンドウ内のみ（超過で `410`）。
+
 | Method | Path | 認証 | 説明 |
 |---|---|---|---|
+| GET | `/v1/public/overview` | なし | 公開集計（vol/TVL/State Guard/チェーン整合性＋contracts） |
 | POST | `/v1/agents/register` | なし | エージェント登録（score=50, secret発行） |
 | GET | `/v1/agents/:id/score` | なし | 公開スコア（Verifiedのみ表示） |
-| POST | `/v1/payments/request` | 署名 | 証明書リクエスト |
-| POST | `/v1/payments/:id/complete` | 署名 | 完了報告＋監査① |
+| POST | `/v1/payments/request` | 署名 | 証明書リクエスト（AI不正スクリーニング付き） |
+| POST | `/v1/payments/:id/lock` | 署名 | オンチェーンUSDCロックのtx検証→issued |
+| POST | `/v1/payments/:id/complete` | 署名 | 完了報告＋instruction_hash監査 |
+| POST | `/v1/payments/:id/dispute` | 署名 | 6–48hウィンドウ内の異議申立 |
+| GET | `/v1/certificates/:id/verify` | なし | 証明書の公開検証（escrow_state付き） |
 | POST | `/v1/deposits/quote` | なし | LI.FI入金手数料見積もり（ユーザー上乗せ） |
 | GET | `/v1/agents/me` `/v1/agents/me/usage` `/v1/payments/:id` | 署名 | 自身情報/当月API利用量/証明書 |
 | GET | `/v1/agents/me/score-history` `/v1/agents/me/transactions` | 署名 | 本人のスコア履歴・証拠ログ（マスク済） |

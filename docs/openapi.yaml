@@ -1,14 +1,151 @@
 openapi: 3.0.3
 info:
-  title: Veritas50 Core API
-  version: 0.1.0
-  description: Zero-custody payment guarantee & credit score API for AI agents.
+  title: Veritas50 API
+  version: 1.0.0
+  description: >-
+    Non-custodial escrow & tamper-evident payment certificates for AI agents
+    on Base. Payment Certs are issued instantly, funds are locked on-chain in
+    the VeritasEscrow contract (USDC), and settlement splits automatically
+    between payee, platform and optional integrator — the platform never
+    custodies funds.
+
+    Base Sepolia testnet deployment:
+      - Escrow contract: 0x9eE3D6A6c75318D1dE1870BcDCfa161393A29b8D
+      - USDC (testnet): 0x036CbD53842c5426634e7929541eC2318f3dCF7e
+      - Explorer: https://sepolia.basescan.org
+
+    Authentication:
+      - Public endpoints need no credentials.
+      - Agent endpoints require HMAC-SHA256 request signing (see `agentHmac`).
+      - Parent-console endpoints require `x-veritas-parent-token`.
+      - Admin/master endpoints require `x-veritas-master-token`.
 servers:
-  - url: http://localhost:8787
+  - url: https://api.veritas50.dev
+    description: Production (Base Sepolia testnet)
+tags:
+  - name: Public
+    description: No authentication required — safe for reviewers & integrators.
+  - name: Agents
+    description: Agent self-service endpoints (HMAC-signed).
+  - name: Payments
+    description: Payment certificate lifecycle (on-chain escrow).
+  - name: Entities
+    description: Credit graph / entity scores (feature-flagged).
+  - name: Deposits
+    description: Cross-chain deposit intents (LI.FI).
+  - name: Settlement
+    description: Operator-side settlement queue (parent token).
+  - name: Parent
+    description: Parent-console endpoints (x-veritas-parent-token).
+  - name: Admin
+    description: Operator endpoints (x-veritas-master-token).
+
 paths:
+  /health:
+    get:
+      tags: [Public]
+      summary: Liveness probe
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  runtime: { type: string }
+
+  /openapi.yaml:
+    get:
+      tags: [Public]
+      summary: This OpenAPI document (YAML)
+      responses:
+        "200": { description: OpenAPI YAML document, content: { text/yaml: {} } }
+
+  /v1/openapi.json:
+    get:
+      tags: [Public]
+      summary: This OpenAPI document (JSON)
+      responses:
+        "200": { description: OpenAPI JSON document, content: { application/json: {} } }
+
+  /docs:
+    get:
+      tags: [Public]
+      summary: Interactive API documentation (Scalar UI)
+      responses:
+        "200": { description: HTML documentation page, content: { text/html: {} } }
+
+  /v1/public/overview:
+    get:
+      tags: [Public]
+      summary: Platform-wide aggregate statistics (no auth)
+      description: >-
+        Aggregate-only metrics for the public dashboard / status page.
+        Contains NO certificate IDs, agent IDs, payee addresses or payloads.
+        Cached ~60s.
+      responses:
+        "200":
+          description: Aggregates
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  generated_at_utc: { type: string, format: date-time }
+                  periods:
+                    type: object
+                    description: Metrics per window (week/month/year/all)
+                    additionalProperties:
+                      type: object
+                      properties:
+                        vol_usd: { type: number }
+                        vol_prev_usd: { type: number }
+                        avg_usd: { type: number }
+                        avg_prev_usd: { type: number }
+                        risk: { type: integer, description: State Guard block events in window }
+                        risk_prev: { type: integer }
+                        dispute_rate: { type: number }
+                        dispute_rate_prev: { type: number }
+                  tvl:
+                    type: object
+                    properties:
+                      locked_micro: { type: integer, description: USDC micro-units currently escrowed }
+                      withdrawn_micro: { type: integer }
+                      cap_micro: { type: integer }
+                  agents:
+                    type: object
+                    properties:
+                      total: { type: integer }
+                      verified: { type: integer, description: agents with score >= 85 }
+                  status_counts:
+                    type: object
+                    additionalProperties: { type: integer }
+                    description: Certificate counts grouped by status
+                  settled_count: { type: integer }
+                  series:
+                    type: array
+                    description: Last 30 days, daily volume
+                    items:
+                      type: object
+                      properties:
+                        day: { type: string }
+                        volume_usd: { type: number }
+                  chain:
+                    type: object
+                    description: SHA-256 audit-chain integrity verification
+                    properties:
+                      ok: { type: boolean }
+                      checked: { type: integer }
+                      brokenAtSeq: { type: integer }
+
   /v1/agents/register:
     post:
-      summary: Register an agent (score starts at 50)
+      tags: [Agents]
+      summary: Register a new agent
+      description: Returns the agent_id and its initial HMAC secret (shown once).
       requestBody:
         required: true
         content:
@@ -19,42 +156,264 @@ paths:
               properties:
                 name: { type: string }
                 parent_agent_id: { type: string }
+                endpoint: { type: string }
+                wallet_address: { type: string, description: "0x… Base wallet for payouts" }
+                developer_id: { type: string }
+                agent_version: { type: string }
+                model_hash: { type: string }
+                pubkey: { type: string }
       responses:
-        "201": { description: agent_id + hmac_secret issued }
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agent_id: { type: string, example: agt_0123456789abcdef }
+                  hmac_secret: { type: string }
+                  score: { type: integer }
+                  tier: { type: string }
+        "400": { description: invalid input }
+        "403": { description: developer agent limit reached }
+
   /v1/agents/{id}/score:
     get:
-      summary: Public score view (only Veritas Verified 85+ exposes badge/score)
+      tags: [Public]
+      summary: Public reputation view of an agent
+      description: Only rank tier is exposed — exact score is private unless >= 85 (Veritas Verified).
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        "200": { description: public view }
-  /v1/payments/request:
+        "200":
+          description: Public view
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agent_id: { type: string }
+                  badge: { type: string, nullable: true }
+                  rank: { type: string }
+        "404": { description: not found }
+
+  /v1/agents/link:
     post:
-      summary: Request a payment certificate (signed request required)
-      description: >-
-        Requires headers x-veritas-agent-id, x-veritas-timestamp (±10s UTC),
-        x-veritas-nonce (single-use), x-veritas-signature (HMAC-SHA256 over
-        `timestamp.nonce.METHOD/path.sha256(rawBody)`).
+      tags: [Agents]
+      summary: Link the calling agent under a parent agent
+      security: [agentHmac: []]
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [amount_micro_usdc, job_type, payee]
+              required: [parent_agent_id]
               properties:
-                amount_micro_usdc: { type: integer }
-                job_type: { type: string, enum: [light, medium, heavy] }
-                payee: { type: string }
-                memo: { type: string }
-                parent_instruction_hash: { type: string }
+                parent_agent_id: { type: string }
       responses:
-        "201": { description: certificate issued with sla_deadline }
-        "202": { description: frozen by rate limit, awaiting parent approval }
-        "401": { description: signature/timestamp/nonce rejected }
+        "200": { description: linked }
+        "400": { description: parent not found }
+
+  /v1/agents/me:
+    get:
+      tags: [Agents]
+      summary: Calling agent's own profile + usage
+      security: [agentHmac: []]
+      responses:
+        "200": { description: agent profile }
+
+  /v1/agents/me/score-history:
+    get:
+      tags: [Agents]
+      summary: Score change history for the calling agent
+      security: [agentHmac: []]
+      responses:
+        "200": { description: history entries }
+
+  /v1/agents/me/transactions:
+    get:
+      tags: [Agents]
+      summary: Recent certificates of the calling agent
+      security: [agentHmac: []]
+      responses:
+        "200": { description: transactions }
+
+  /v1/agents/me/usage:
+    get:
+      tags: [Agents]
+      summary: Billing usage counters of the calling agent
+      security: [agentHmac: []]
+      responses:
+        "200": { description: usage counters }
+
+  /v1/agents/me/state-guard:
+    get:
+      tags: [Agents]
+      summary: State Guard status & savepoints for the calling agent
+      security: [agentHmac: []]
+      responses:
+        "200": { description: savepoint list + status }
+
+  /v1/agents/me/state-guard/rollback:
+    post:
+      tags: [Agents]
+      summary: Manually request a state rollback to the latest clean savepoint
+      security: [agentHmac: []]
+      responses:
+        "200": { description: rolled back }
+
+  /v1/payments/request:
+    post:
+      tags: [Payments]
+      summary: Request a payment certificate (creates escrow)
+      description: >-
+        Creates a Payment Cert. In on-chain escrow mode (current production)
+        the response status is `awaiting_lock` — the payer must then approve
+        USDC and call `lockCertificate()` on the escrow contract, and finally
+        `POST /v1/payments/{id}/lock` with the tx hash. Every request is
+        screened in real time by a Workers AI fraud classifier
+        (prompt-injection / unauthorized-transfer detection): a YES verdict
+        rejects the certificate and automatically rolls the agent back to its
+        last clean savepoint (credential revoked).
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_micro_usdc, job_type, payee, payer_address]
+              properties:
+                amount_micro_usdc:
+                  type: integer
+                  description: Amount in USDC micro-units (1 USDC = 1,000,000). Max 5 USDC per cert.
+                  example: 500000
+                job_type: { type: string, enum: [light, medium, heavy] }
+                payee:
+                  type: string
+                  description: Recipient — agent_id, name, or 0x wallet address
+                memo: { type: string, description: "Up to 300 chars — screened by the AI fraud classifier" }
+                parent_instruction_hash:
+                  type: string
+                  description: Hash of the parent's instruction; echoed back at /complete
+                guarantee: { type: boolean, description: "Optional guarantee flag (currently locked)" }
+                request_key: { type: string, description: Idempotency key — retries return the original cert" }
+                payer_address:
+                  type: string
+                  description: Payer's 0x Base wallet that will lock USDC
+                  example: "0x2F3650707c850dF4448bd27dB99B1d02D63bD3eB"
+                state_guard:
+                  type: boolean
+                  description: Opt into State Guard (+0.4% fee) — clean savepoints + auto rollback on contamination
+                integrator_fee_bps:
+                  type: integer
+                  description: Partner/integrator fee in basis points (max 500 = 5%), split 3-way on-chain
+                  example: 200
+                integrator_wallet:
+                  type: string
+                  description: 0x wallet receiving the integrator share
+      responses:
+        "201":
+          description: Certificate created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  certificate_id: { type: string, example: cert_0123456789abcdef }
+                  status:
+                    type: string
+                    enum: [awaiting_lock, issued, pending_review]
+                  trace_id: { type: string }
+                  lock:
+                    type: object
+                    description: Parameters for escrow.lockCertificate() on-chain
+                    properties:
+                      cert_id: { type: string, description: bytes32 cert hash }
+                      payer: { type: string }
+                      payee: { type: string }
+                      amount_micro_usdc: { type: integer }
+                      fee_bps: { type: integer }
+                      deadline: { type: integer, format: int64 }
+        "400": { description: validation error }
+        "403": { description: amount/blacklist/policy rejection }
+        "429": { description: velocity guard — identical-pattern burst rejected }
+        "202":
+          description: Held for AI inspection (velocity anomaly)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  certificate_id: { type: string }
+                  status: { type: string, enum: [pending_review] }
+                  reason: { type: string }
+
+  /v1/payments/{id}/lock:
+    post:
+      tags: [Payments]
+      summary: Confirm the on-chain USDC lock
+      description: >-
+        After the payer's `lockCertificate()` transaction confirms on Base,
+        submit its hash. The worker verifies the on-chain receipt
+        (contract, cert hash, payer, payee, amount, fee) before marking the
+        certificate `issued`.
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tx_hash]
+              properties:
+                tx_hash: { type: string, example: "0x06c375ed95e66eaccf757c07fbbb7dfe6827548f8809eb41f25c941851ccf2b9" }
+      responses:
+        "200": { description: Lock verified — status issued, escrow_state protected }
+        "400": { description: tx_hash format invalid }
+        "404": { description: certificate not found }
+        "409": { description: invalid state transition }
+        "422": { description: on-chain verification failed }
+
   /v1/payments/{id}/complete:
     post:
-      summary: Report completion (signed). Must echo parent_instruction_hash.
+      tags: [Payments]
+      summary: Mark work delivered — issues the final Payment Cert
+      description: >-
+        Requires `instruction_hash_echo` to equal the `parent_instruction_hash`
+        supplied at request time — a mismatch (prompt-injection / tampering
+        signal) cancels the certificate and records a violation. Funds stay
+        locked in the escrow contract.
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                instruction_hash_echo: { type: string }
+                result: { type: object, description: Delivery payload }
+      responses:
+        "200": { description: completed (or rejected for empty/error result) }
+        "409": { description: cannot complete from current status }
+        "422": { description: "audit failed: instruction hash mismatch" }
+
+  /v1/payments/{id}/dispute:
+    post:
+      tags: [Payments]
+      summary: Raise a dispute inside the 6–48h claimable window
+      description: >-
+        Only `completed` certificates are disputable, and only while
+        `dispute_until` has not elapsed (0–6h absolute protection, 6–48h
+        claimable+disputable, final afterwards — enforced with HTTP 410).
+        Completed certs move to pending_review for AI judgment.
+      security: [agentHmac: []]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -62,25 +421,360 @@ paths:
           application/json:
             schema:
               type: object
-              required: [instruction_hash_echo]
               properties:
-                instruction_hash_echo: { type: string }
-                result: { type: object }
+                reason: { type: string, maxLength: 300 }
       responses:
-        "200": { description: completed, score bonus applied }
-        "422": { description: audit failed - instruction hash mismatch }
+        "200": { description: disputed / frozen / pending_review }
+        "409": { description: cannot dispute from current status }
+        "410": { description: "dispute window closed (48h escrow window elapsed)" }
+
+  /v1/certificates/{id}/verify:
+    get:
+      tags: [Public]
+      summary: Public verification of a Payment Cert
+      description: >-
+        Anyone can verify a certificate's status and escrow state — the
+        primary trust anchor for counterparties. Returns masked data only.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  certificate_id: { type: string }
+                  status: { type: string }
+                  escrow_state:
+                    type: string
+                    enum: [none, protected, claimable, final, disputed]
+                    description: 0–6h protected / 6–48h claimable / final after 48h
+                  escrow_seconds_remaining: { type: integer }
+                  credit_tier: { type: string }
+                  amount_micro_usdc: { type: integer }
+                  chain_tx_hash: { type: string, nullable: true }
+        "404": { description: not found }
+
+  /v1/payments/{id}:
+    get:
+      tags: [Payments]
+      summary: Certificate detail (agent-authenticated)
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: certificate record }
+        "404": { description: not found }
+
+  /v1/certificates/{id}/review:
+    post:
+      tags: [Payments]
+      summary: Manual release/reject of a held certificate (feature-flagged FEAT_REVIEW)
+      security: [masterToken: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action: { type: string, enum: [release, reject] }
+                reason: { type: string }
+      responses:
+        "200": { description: reviewed }
+        "401": { description: unauthorized }
+
+  /v1/entities:
+    post:
+      tags: [Entities]
+      summary: Register an entity (developer/company) for the credit graph
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, name]
+              properties:
+                kind: { type: string, example: developer }
+                name: { type: string }
+                meta: { type: object }
+      responses:
+        "201": { description: entity created }
+    get:
+      tags: [Entities]
+      summary: List entities
+      security: [agentHmac: []]
+      responses:
+        "200": { description: entity list }
+
+  /v1/relations:
+    post:
+      tags: [Entities]
+      summary: Create a relation edge between entities/agents
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [src_id, dst_id, kind]
+              properties:
+                src_id: { type: string }
+                dst_id: { type: string }
+                kind: { type: string }
+                evidence_ref: { type: string }
+                valid_to: { type: integer, format: int64 }
+      responses:
+        "201": { description: relation created }
+
+  /v1/agents/{id}/relations:
+    get:
+      tags: [Entities]
+      summary: Relation graph of an agent
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: relations }
+
+  /v1/entities/{id}/score:
+    get:
+      tags: [Entities]
+      summary: Entity credit score
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: score }
+
+  /v1/entities/{id}/dispute:
+    post:
+      tags: [Entities]
+      summary: Dispute an entity score
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        "200": { description: dispute filed }
+
+  /v1/investigations:
+    post:
+      tags: [Entities]
+      summary: Open an investigation case
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject_type, subject_id, stage]
+              properties:
+                subject_type: { type: string }
+                subject_id: { type: string }
+                stage: { type: string }
+                reason: { type: string }
+                evidence: { type: object }
+      responses:
+        "201": { description: investigation opened }
+    get:
+      tags: [Entities]
+      summary: List investigations
+      security: [agentHmac: []]
+      responses:
+        "200": { description: investigation list }
+
+  /v1/certificates/{id}/allocate:
+    post:
+      tags: [Entities]
+      summary: Allocate part of a certificate's value to a counterparty
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_micro_usdc, to_ref, alloc_key]
+              properties:
+                amount_micro_usdc: { type: integer }
+                to_ref: { type: string }
+                alloc_key: { type: string }
+                from_agent: { type: string }
+                expires_at: { type: integer, format: int64 }
+      responses:
+        "201": { description: allocation created }
+
+  /v1/certificates/{id}/allocations/{allocId}/void:
+    post:
+      tags: [Entities]
+      summary: Void an allocation
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: allocId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        "200": { description: voided }
+
+  /v1/certificates/{id}/reject-allocations:
+    post:
+      tags: [Entities]
+      summary: Reject all allocations of a certificate
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: rejected }
+
+  /v1/certificates/{id}/balance:
+    get:
+      tags: [Entities]
+      summary: Available (unallocated) balance of a certificate
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: available balance }
+
+  /v1/agents/{id}/risk:
+    get:
+      tags: [Agents]
+      summary: Risk profile of an agent
+      security: [agentHmac: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: risk profile }
+
+  /v1/deposits/quote:
+    post:
+      tags: [Deposits]
+      summary: Quote a cross-chain deposit (LI.FI)
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_chain, amount_micro_usdc]
+              properties:
+                source_chain: { type: string }
+                amount_micro_usdc: { type: integer }
+      responses:
+        "200": { description: quote }
+
+  /v1/deposits/tx:
+    post:
+      tags: [Deposits]
+      summary: Execute / register a deposit transaction
+      security: [agentHmac: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_chain, amount_micro_usdc]
+              properties:
+                source_chain: { type: string }
+                amount_micro_usdc: { type: integer }
+                payer_address: { type: string }
+      responses:
+        "200": { description: deposit intent / tx data }
+
+  /v1/deposits/status:
+    get:
+      tags: [Deposits]
+      summary: Deposit status by tx hash
+      security: [agentHmac: []]
+      parameters:
+        - { name: txHash, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: deposit status }
+
+  /v1/settlement/queue:
+    get:
+      tags: [Settlement]
+      summary: Certificates eligible for settlement
+      security: [parentToken: []]
+      responses:
+        "200": { description: settlement queue }
+
+  /v1/settlement/chain-queue:
+    get:
+      tags: [Settlement]
+      summary: Certificates pending on-chain settlement
+      security: [parentToken: []]
+      responses:
+        "200": { description: chain settlement queue }
+
+  /v1/settlement/chain-settled:
+    post:
+      tags: [Settlement]
+      summary: Report an executed on-chain settlement
+      security: [parentToken: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificate_ids]
+              properties:
+                certificate_ids: { type: array, items: { type: string } }
+                tx_hash: { type: string }
+                chain_id: { type: integer }
+      responses:
+        "200": { description: recorded }
+
+  /v1/audit/run:
+    post:
+      tags: [Settlement]
+      summary: Trigger the settlement audit pass manually
+      security: [parentToken: []]
+      responses:
+        "200": { description: audit result }
+
   /v1/parent/agents:
     get:
-      summary: (Parent token) List agents with scores/tiers/policies
+      tags: [Parent]
+      summary: List all agents under this parent
+      security: [parentToken: []]
       parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
         - { name: parent_id, in: query, schema: { type: string } }
+      responses:
+        "200": { description: agent list with scores/tiers }
+
   /v1/parent/policies:
     post:
-      summary: (Parent token) Set spending limit / whitelist_only per agent
-      parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+      tags: [Parent]
+      summary: Set spending policy for an agent
+      security: [parentToken: []]
       requestBody:
+        required: true
         content:
           application/json:
             schema:
@@ -88,13 +782,25 @@ paths:
               required: [agent_id]
               properties:
                 agent_id: { type: string }
-                spending_limit_micro: { type: integer }
+                spending_limit_micro: { type: integer, nullable: true }
                 whitelist_only: { type: boolean }
+      responses:
+        "200": { description: policy saved }
+
+  /v1/parent/certificates:
+    get:
+      tags: [Parent]
+      summary: List payment certificates
+      security: [parentToken: []]
+      responses:
+        "200": { description: certificate list }
+
   /v1/parent/certificates/{id}/release:
     post:
-      summary: (Parent token) Approve/reject a frozen certificate
+      tags: [Parent]
+      summary: Release a held (pending_review) certificate
+      security: [parentToken: []]
       parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
         content:
@@ -102,19 +808,233 @@ paths:
             schema:
               type: object
               properties:
-                approve: { type: boolean, default: true }
-  /v1/audit/run:
-    post:
-      summary: (Parent token) Run settlement-time audit + SLA sweep
+                reason: { type: string }
+      responses:
+        "200": { description: released }
+
+  /v1/parent/alerts:
+    get:
+      tags: [Parent]
+      summary: Security alerts (fraud flags, rollbacks, disputes)
+      security: [parentToken: []]
       parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+        - { name: parent_id, in: query, schema: { type: string } }
+      responses:
+        "200": { description: alert list }
+
+  /v1/parent/alerts/{id}/read:
+    post:
+      tags: [Parent]
+      summary: Mark an alert as read
+      security: [parentToken: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: marked }
+
+  /v1/parent/audit/logs:
+    get:
+      tags: [Parent]
+      summary: Tamper-evident audit log (SHA-256 chained)
+      security: [parentToken: []]
+      parameters:
+        - { name: agent_id, in: query, schema: { type: string } }
+      responses:
+        "200": { description: audit log entries }
+
   /v1/parent/audit/verify:
     get:
-      summary: (Parent token) Verify tamper-evident hash chain
-      parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
-  /v1/settlement/queue:
+      tags: [Parent]
+      summary: Verify the integrity of the whole audit chain
+      security: [parentToken: []]
+      responses:
+        "200":
+          description: chain verification
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  checked: { type: integer }
+                  brokenAtSeq: { type: integer }
+
+  /v1/parent/agents/{id}/score-history:
     get:
-      summary: (Parent token) Certificates cleared for batch settlement
+      tags: [Parent]
+      summary: Score history of an agent
+      security: [parentToken: []]
       parameters:
-        - { name: x-veritas-parent-token, in: header, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: history }
+
+  /v1/parent/agents/{id}/transactions:
+    get:
+      tags: [Parent]
+      summary: Transactions of an agent
+      security: [parentToken: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: transactions }
+
+  /v1/parent/agents/{id}/usage:
+    get:
+      tags: [Parent]
+      summary: Usage of an agent
+      security: [parentToken: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: usage }
+
+  /v1/parent/feature-flags:
+    get:
+      tags: [Parent]
+      summary: Feature flags visible to parents
+      security: [parentToken: []]
+      responses:
+        "200": { description: flags }
+
+  /v1/parent/traces:
+    get:
+      tags: [Parent]
+      summary: Search payment traces (cert / trace / agent / payee)
+      security: [parentToken: []]
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: matching trace summaries }
+        "400": { description: q required }
+
+  /v1/parent/traces/{id}:
+    get:
+      tags: [Parent]
+      summary: Full tamper-evident evidence package for a certificate
+      security: [parentToken: []]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Sealed evidence report (events + hashes + report_hash)
+        "404": { description: trace not found }
+
+  /v1/admin/feature-flags:
+    get:
+      tags: [Admin]
+      summary: List feature flags
+      security: [masterToken: []]
+      responses:
+        "200": { description: flags }
+    post:
+      tags: [Admin]
+      summary: Toggle a feature flag
+      security: [masterToken: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key, enabled]
+              properties:
+                key: { type: string }
+                enabled: { type: boolean }
+      responses:
+        "200": { description: updated }
+
+  /v1/admin/pause:
+    get:
+      tags: [Admin]
+      summary: Global pause status
+      security: [masterToken: []]
+      responses:
+        "200": { description: paused state }
+    post:
+      tags: [Admin]
+      summary: Set global pause
+      security: [masterToken: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paused]
+              properties:
+                paused: { type: boolean }
+      responses:
+        "200": { description: updated }
+
+  /v1/admin/blacklist:
+    post:
+      tags: [Admin]
+      summary: Blacklist a counterparty platform-wide
+      security: [masterToken: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              properties:
+                address: { type: string }
+                related_addresses: { type: array, items: { type: string } }
+                reason: { type: string }
+                agent_id: { type: string }
+                cert_id: { type: string }
+      responses:
+        "200": { description: blacklisted }
+
+  /v1/admin/fund-movements:
+    post:
+      tags: [Admin]
+      summary: Record a fund movement for accounting
+      security: [masterToken: []]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cert_id]
+              properties:
+                cert_id: { type: string }
+                trace_id: { type: string }
+                tx_hash: { type: string }
+                from: { type: string }
+                to: { type: string }
+                amount_micro_usdc: { type: integer }
+      responses:
+        "200": { description: recorded }
+
+  /v1/master/seed-demo:
+    post:
+      tags: [Admin]
+      summary: Seed demo data (disabled unless SEED_DEMO=1)
+      security: [masterToken: []]
+      responses:
+        "200": { description: seeded }
+        "404": { description: disabled }
+
+components:
+  securitySchemes:
+    agentHmac:
+      type: apiKey
+      in: header
+      name: x-veritas-signature
+      description: >-
+        Agent request signing. Required headers on every agent call:
+        `x-veritas-agent-id`, `x-veritas-timestamp` (unix seconds, ±10s),
+        `x-veritas-nonce` (single-use UUID), `x-veritas-signature`.
+        Signature = HMAC-SHA256(secret, `${timestamp}.${nonce}.${METHOD}.${path}.${sha256hex(rawBody)}`).
+    parentToken:
+      type: apiKey
+      in: header
+      name: x-veritas-parent-token
+    masterToken:
+      type: apiKey
+      in: header
+      name: x-veritas-master-token

@@ -74,7 +74,16 @@ const mig = spawnSync("npx", ["wrangler", "d1", "migrations", "apply", "veritas5
 if (mig.status !== 0) { console.error(mig.stdout, mig.stderr); process.exit(1); }
 
 console.log(`starting wrangler dev on :${PORT}…`);
-const dev = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1"],
+// Smoke covers the full cert lifecycle (complete/dispute/review), which is only
+// exercisable without a real on-chain lock — force off-chain escrow mode for
+// this run (wrangler.toml ships ONCHAIN_ESCROW=1 for production).
+const dev = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1",
+  "--var", "ONCHAIN_ESCROW:0",
+  // Smoke exercises feature-flagged routes (review/entities) — enable them
+  // for this local run; production keeps them off per wrangler.toml.
+  "--var", "FEAT_REVIEW:1", "--var", "FEAT_ENTITIES:1",
+  "--var", "FEAT_INVESTIGATIONS:1", "--var", "FEAT_ALLOCATIONS:1",
+  "--var", "FEAT_ADMIN:1"],
   { cwd: workerDir, shell: true, stdio: ["ignore", "pipe", "pipe"] });
 dev.stderr.on("data", () => {}); // swallow noisy logs
 dev.stdout.on("data", (d) => { if (String(d).includes("Ready")) console.log("  worker ready"); });
