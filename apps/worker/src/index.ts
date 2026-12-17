@@ -722,6 +722,87 @@ app.get("/v1/agents/:id/score", async (c) => {
   });
 });
 
+// ---------- public aggregate stats (no auth — status page / grant reviewers) ----------
+// Returns ONLY platform-wide aggregates: volumes, counts, rates, daily
+// series. No certificate IDs, agent IDs, payee addresses, or log payloads
+// are exposed. Cached per-isolate for 60s.
+let pubOverviewCache: { at: number; body: unknown } | null = null;
+
+app.get("/v1/public/overview", async (c) => {
+  if (pubOverviewCache && nowSec() - pubOverviewCache.at < 60)
+    return c.json(pubOverviewCache.body);
+  const db = c.env.DB;
+  const now = nowSec();
+  const { results: certs } = await db.prepare(
+    "SELECT status, amount_micro_usdc, agent_id, created_at, settled_at FROM certificates"
+  ).all<any>();
+  const { results: riskLogs } = await db.prepare(
+    `SELECT kind, created_at FROM audit_logs WHERE kind IN
+     ('audit_fail','rate_limit_freeze','rate_limit_flag','ai_fraud_flag','blacklist','settlement_reject','state_guard_rollback','dispute')`
+  ).all<any>();
+  const agentRow = await db.prepare(
+    "SELECT COUNT(*) total, COALESCE(SUM(CASE WHEN score >= 85 THEN 1 ELSE 0 END),0) verified FROM agents"
+  ).first<{ total: number; verified: number }>();
+
+  const GOOD = new Set(["issued", "completed", "settled"]);
+  const RISK = new Set(["audit_fail", "rate_limit_freeze", "rate_limit_flag", "ai_fraud_flag", "blacklist", "settlement_reject", "state_guard_rollback"]);
+  const inWin = (ts: number | null | undefined, lo: number, hi = Infinity) =>
+    ts != null && ts >= lo && ts < hi;
+  const volOf = (l: any[]) => l.filter(x => GOOD.has(x.status)).reduce((a, x) => a + x.amount_micro_usdc, 0) / 1e6;
+  const riskIn = (lo: number, hi = Infinity) => riskLogs.filter(l => RISK.has(l.kind) && inWin(l.created_at, lo, hi)).length;
+  const dispIn = (lo: number, hi = Infinity) => riskLogs.filter(l => l.kind === "dispute" && inWin(l.created_at, lo, hi)).length;
+  const agentsTotal = agentRow?.total ?? 0;
+
+  const SPANS: [string, number][] = [["week", 7 * 86400], ["month", 30 * 86400], ["year", 365 * 86400], ["all", Infinity]];
+  const periods: Record<string, unknown> = {};
+  for (const [name, span] of SPANS) {
+    const curLo = isFinite(span) ? now - span : 0;
+    const prevLo = isFinite(span) ? now - 2 * span : Infinity;
+    const prevHi = curLo === 0 ? Infinity : curLo;
+    const curC = certs.filter(x => inWin(x.created_at, curLo));
+    const prevC = isFinite(span) ? certs.filter(x => inWin(x.created_at, prevLo, prevHi)) : [];
+    const volCur = volOf(curC), volPrev = volOf(prevC);
+    const agCur = new Set(curC.map(x => x.agent_id)).size || agentsTotal || 1;
+    const agPrev = new Set(prevC.map(x => x.agent_id)).size || agentsTotal || 1;
+    const certsCurN = curC.filter(x => GOOD.has(x.status)).length || 1;
+    const certsPrevN = prevC.filter(x => GOOD.has(x.status)).length || 1;
+    periods[name] = {
+      vol_usd: Math.round(volCur * 100) / 100, vol_prev_usd: Math.round(volPrev * 100) / 100,
+      avg_usd: Math.round((volCur / agCur) * 100) / 100, avg_prev_usd: Math.round((volPrev / agPrev) * 100) / 100,
+      risk: riskIn(curLo), risk_prev: isFinite(span) ? riskIn(prevLo, prevHi) : 0,
+      dispute_rate: Math.round((dispIn(curLo) / certsCurN) * 10000) / 100,
+      dispute_rate_prev: isFinite(span) ? Math.round((dispIn(prevLo, prevHi) / certsPrevN) * 10000) / 100 : 0,
+    };
+  }
+
+  const lockedMicro = certs.filter(x => !x.settled_at && ["awaiting_lock", "issued", "completed"].includes(x.status))
+    .reduce((a, x) => a + x.amount_micro_usdc, 0);
+  const withdrawnMicro = certs.filter(x => !!x.settled_at).reduce((a, x) => a + x.amount_micro_usdc, 0);
+
+  const dayStart = now - (now % 86400);
+  const series = [];
+  for (let d = 29; d >= 0; d--) {
+    const lo = dayStart - d * 86400;
+    const v = certs.filter(x => GOOD.has(x.status) && inWin(x.created_at, lo, lo + 86400))
+      .reduce((a, x) => a + x.amount_micro_usdc, 0) / 1e6;
+    series.push({ day: new Date(lo * 1000).toISOString().slice(0, 10), volume_usd: Math.round(v * 100) / 100 });
+  }
+
+  const statusCounts: Record<string, number> = {};
+  for (const r of certs) statusCounts[r.status] = (statusCounts[r.status] ?? 0) + 1;
+  const settledCount = certs.filter(x => !!x.settled_at).length;
+  const chain = await verifyChain(db);
+
+  const body = {
+    generated_at_utc: new Date(now * 1000).toISOString(),
+    periods, tvl: { locked_micro: lockedMicro, withdrawn_micro: withdrawnMicro, cap_micro: 100_000_000 },
+    agents: { total: agentsTotal, verified: agentRow?.verified ?? 0 },
+    status_counts: statusCounts, settled_count: settledCount, series, chain,
+  };
+  pubOverviewCache = { at: now, body };
+  return c.json(body);
+});
+
 // ---------- agent endpoints ----------
 
 app.post("/v1/agents/register", async (c) => {
