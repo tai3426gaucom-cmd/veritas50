@@ -25,3 +25,4 @@ contracts/retry-lock.mjs
 contracts/scripts/e2e-onchain.mjs
 apps/worker/test/tmp-onchain.mts
 .parent-token.local
+video-tmp-aiscreen/

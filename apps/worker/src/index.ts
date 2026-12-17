@@ -1060,7 +1060,7 @@ app.post("/v1/payments/request", async (c) => {
       // Gray-zone verdicts are isolated from settlement — never auto-rejected,
       // never auto-cleared. They wait in pending_review for investigation.
       if (!suspicious && gray) {
-        await db.prepare("UPDATE certificates SET status = 'pending_review' WHERE id = ? AND status = 'issued'")
+        await db.prepare("UPDATE certificates SET status = 'pending_review' WHERE id = ? AND status IN ('issued','awaiting_lock')")
           .bind(certId).run();
         await appendLog(db, {
           agentId: agent.id, parentId: agent.parent_id, kind: "ai_review_hold", refId: certId,
@@ -1076,9 +1076,13 @@ app.post("/v1/payments/request", async (c) => {
         ).bind(certId).first();
         if (flagged) {
           const dl = slaDeadline(job_type, nowSec());
-          const rel = await db.prepare(
-            "UPDATE certificates SET status = 'issued', sla_deadline = ?, settle_after = ? WHERE id = ? AND status = 'pending_review'"
-          ).bind(dl, nowSec() + 6 * 3600, certId).run();
+          const rel = onchainMode
+            ? await db.prepare(
+                "UPDATE certificates SET status = 'awaiting_lock', sla_deadline = NULL, settle_after = NULL WHERE id = ? AND status = 'pending_review'"
+              ).bind(certId).run()
+            : await db.prepare(
+                "UPDATE certificates SET status = 'issued', sla_deadline = ?, settle_after = ? WHERE id = ? AND status = 'pending_review'"
+              ).bind(dl, nowSec() + 6 * 3600, certId).run();
           if ((rel.meta?.changes ?? 0) > 0)
             await appendLog(db, {
               agentId: agent.id, parentId: agent.parent_id, kind: "ai_review_clear", refId: certId,
@@ -1091,7 +1095,7 @@ app.post("/v1/payments/request", async (c) => {
         // YES verdict: block THIS transaction only (reject the certificate).
         // NO score deduction — a false positive must never hurt the agent.
         const rejected = await db.prepare(
-          "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','pending_review')"
+          "UPDATE certificates SET status = 'rejected' WHERE id = ? AND status IN ('issued','pending_review','awaiting_lock')"
         ).bind(certId).run();
         await voidCascade(db, certId, 0);
         if ((rejected.meta?.changes ?? 0) > 0) {
@@ -1110,14 +1114,16 @@ app.post("/v1/payments/request", async (c) => {
       console.log("ai fraud screen error:", e);
     }
   };
-  // AI screen only applies to 'issued' certs — awaiting_lock certs are
-  // screened after the lock is confirmed (POST /v1/payments/:id/lock).
-  if (!onchainMode) {
-    try {
-      c.executionCtx.waitUntil(aiScreen());
-    } catch {
-      aiScreen().catch(() => {});
-    }
+  // AI fraud screen runs for every certificate in both modes. In on-chain
+  // mode a YES verdict rejects the cert while it is still awaiting_lock —
+  // i.e. before any funds move — and rolls the agent back to its last
+  // clean savepoint. If the agent already locked on-chain, the cert is
+  // still rejected and the locked USDC stays recoverable via the contract
+  // deadline void.
+  try {
+    c.executionCtx.waitUntil(aiScreen());
+  } catch {
+    aiScreen().catch(() => {});
   }
 
   if (anomalyFlag && !onchainMode) {
