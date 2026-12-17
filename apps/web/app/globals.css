@@ -561,6 +561,7 @@ th { background: var(--panel-2); }
 .copy-btn:hover { color: #fff; border-color: var(--base-blue, #635BFF); }
 .copy-btn.copied { color: #34d399; border-color: rgba(16,185,129,.5); background: rgba(16,185,129,.12); }
 .cert-id { border-bottom: 1px dashed var(--border); cursor: default; }
+.id-line { display: flex; align-items: center; gap: 4px; }
 .ev-modal { max-width: 720px; }
 .ev-sec-label { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 8px; }
 .ev-summary { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); }

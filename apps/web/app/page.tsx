@@ -503,7 +503,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
   const AgentCard = ({ a }: { a: Agent }) => (
     <div className="agent-card">
       <div className="agent-card-top">
-        <div><b>{a.name}</b><div className="mono muted">{a.id}</div></div>
+        <div><b>{a.name}</b><div className="mono muted id-line">{a.id}<CopyBtn text={a.id} k={`agt-${a.id}`} /></div></div>
         <b style={{ color: scoreColor(a.score) }}>{a.score}</b>
       </div>
       <ScoreBar score={a.score} />
@@ -718,7 +718,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 <tbody>
                   {agents.map(a => (
                     <tr key={a.id}>
-                      <td className="mono">{a.id}</td><td>{a.name}</td>
+                      <td className="mono"><span className="cert-id" title={a.id}>{shortId(a.id)}</span><CopyBtn text={a.id} k={`agt-${a.id}`} /></td><td>{a.name}</td>
                       <td><b>{a.score}</b><ScoreBar score={a.score} /></td>
                       <td><span className={`badge b-${a.tier}`}>{tk(lang, TIER_KEY[a.tier] ?? a.tier)}</span></td>
                       <td>{a.violations}</td><td>{tk(lang, ST_KEY[a.status] ?? a.status)}</td>
@@ -844,7 +844,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                       <td className="mono">
                         <span className="cert-id" title={c.id}>{shortId(c.id)}</span>
                         <CopyBtn text={c.id} k={`cert-${c.id}`} />
-                      </td><td className="mono">{c.agent_id}</td>
+                      </td><td className="mono"><span className="cert-id" title={c.agent_id}>{shortId(c.agent_id)}</span><CopyBtn text={c.agent_id} k={`agt-${c.agent_id}`} /></td>
                       <td><b>{fmtUsdc(c.amount_micro_usdc)}</b></td>
                       <td>
                         {tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}
@@ -906,9 +906,9 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                   <tbody>
                     {traceResults.map((c: any) => (
                       <tr key={c.certificate_id}>
-                        <td className="mono">{c.certificate_id}</td>
+                        <td className="mono"><span className="cert-id" title={c.certificate_id}>{shortId(c.certificate_id)}</span><CopyBtn text={c.certificate_id} k={`cert-${c.certificate_id}`} /></td>
                         <td className="mono">{c.trace_id}</td>
-                        <td className="mono">{c.agent_id}</td>
+                        <td className="mono"><span className="cert-id" title={c.agent_id}>{shortId(c.agent_id)}</span><CopyBtn text={c.agent_id} k={`agt-${c.agent_id}`} /></td>
                         <td>{tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}</td>
                         <td>{fmtUsdc(c.amount_micro_usdc)}</td>
                         <td className="mono">{c.created_at_utc}</td>
@@ -942,7 +942,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                         <b>{l.kind}</b>
                         <span className="muted"> · {summarizeLogL(l.kind, l.detail?.payload, l.detail?.ref_id ?? null, lang)}</span>
                         <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
-                          {l.agent_id} · {l.created_at ? new Date(l.created_at * 1000).toLocaleString() : "-"}
+                          <span className="cert-id" title={l.agent_id}>{shortId(l.agent_id)}</span><CopyBtn text={l.agent_id} k={`agt-${l.agent_id}`} /> · {l.created_at ? new Date(l.created_at * 1000).toLocaleString() : "-"}
                         </div>
                       </div>
                     </div>
@@ -956,7 +956,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 <tbody>
                   {alerts.map(a => (
                     <tr key={a.id}>
-                      <td>{a.id}</td><td>{tk(lang, ({ rate_limit: "akRateLimit", violation: "akViolation", score_drop: "akScoreDrop", sla_expired: "akSlaExpired" } as Record<string, string>)[a.kind] ?? a.kind)}</td><td className="mono">{a.agent_id}</td>
+                      <td>{a.id}</td><td>{tk(lang, ({ rate_limit: "akRateLimit", violation: "akViolation", score_drop: "akScoreDrop", sla_expired: "akSlaExpired" } as Record<string, string>)[a.kind] ?? a.kind)}</td><td className="mono"><span className="cert-id" title={a.agent_id}>{shortId(a.agent_id)}</span><CopyBtn text={a.agent_id} k={`agt-${a.agent_id}`} /></td>
                       <td>{localizeAlert(a.kind, a.message, lang)}</td>
                       <td>{a.read ? t("readDone") : <button className="secondary" onClick={() => post(`/v1/parent/alerts/${a.id}/read`, {})}>{t("readBtn")}</button>}</td>
                     </tr>
@@ -973,7 +973,7 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                   {logs.map(l => (
                     <Fragment key={l.seq}>
                       <tr onClick={() => setOpenLog(openLog === l.seq ? null : l.seq)} style={{ cursor: "pointer" }}>
-                        <td>{l.seq}</td><td className="mono">{l.agent_id}</td><td>{l.kind}</td>
+                        <td>{l.seq}</td><td className="mono"><span className="cert-id" title={l.agent_id}>{shortId(l.agent_id)}</span><CopyBtn text={l.agent_id} k={`agt-${l.agent_id}`} /></td><td>{l.kind}</td>
                         <td>{summarizeLogL(l.kind, l.detail?.payload, l.detail?.ref_id ?? null, lang)}</td>
                         <td className="mono">{l.hash?.slice(0, 16)}…</td>
                         <td className="mono">{l.created_at ? new Date(l.created_at * 1000).toLocaleString() : "-"}</td>
