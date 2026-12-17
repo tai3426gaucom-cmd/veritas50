@@ -1,0 +1,2 @@
+Real certificates live on production:
+issued -> completed -> settled on-chain.

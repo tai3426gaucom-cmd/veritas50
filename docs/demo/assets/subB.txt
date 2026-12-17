@@ -1,0 +1,2 @@
+Live Base Sepolia tx: 0.2 USDC locked
+-> Payment Cert -> non-custodial settle.

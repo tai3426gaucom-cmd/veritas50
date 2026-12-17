@@ -1,0 +1,29 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#0A0A0D;color:#F7F7F8;font-family:'Segoe UI',system-ui,sans-serif;padding:56px 48px}
+h1{font-size:24px;margin-bottom:4px}.sub{color:#8792A2;font-size:13px;margin-bottom:26px}
+.card{background:#141419;border:1px solid #262630;border-radius:14px;padding:22px 26px;margin-bottom:18px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td{padding:10px 8px;border-bottom:1px solid #262630}tr:last-child td{border:none}
+.mono{font-family:Consolas,monospace;font-size:12.5px}
+.badge{display:inline-block;background:rgba(16,185,129,.15);color:#34d399;border-radius:999px;padding:3px 12px;font-size:12px;font-weight:700}
+.k{color:#8792A2;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+</style></head><body>
+<h1>Non-custodial 3-way split — Base Sepolia</h1>
+<div class="sub">batchSettle() · block 72,512,925 · status <span class="badge">SUCCESS</span> · integrator_fee_bps=200</div>
+<div class="card"><div class="k">Transaction</div>
+<div class="mono" style="font-size:15px;margin-top:6px;word-break:break-all">0x0a10f5a03f6e274696f7b61008cc037e9887375401a145a51f62f0500e19c01f</div>
+<div class="grid" style="margin-top:14px">
+<div><div class="k">From (operator relayer)</div><div class="mono">0x2F3650707c850dF4448bd27dB99B1d02D63bD3eB</div></div>
+<div><div class="k">To (VeritasEscrow v3)</div><div class="mono">0x9eE3D6A6c75318D1dE1870BcDCfa161393A29b8D</div></div>
+<div><div class="k">Gas used</div><div class="mono">116,858</div></div>
+<div><div class="k">Chain</div><div class="mono">Base Sepolia (84532)</div></div>
+</div></div>
+<div class="card"><div class="k">USDC Transfer events — 0.30 USDC settled atomically</div>
+<table><tr><td class="k">Token</td><td class="k">From → To</td><td class="k">Amount</td><td class="k">Recipient</td></tr>
+<tr><td class="mono">USDC</td><td class="mono">Escrow → 0x2F36…D3eB</td><td class="mono" style="color:#8F88FF;font-weight:700">0.0036 USDC</td><td>Platform fee (1.2% State Guard)</td></tr>
+<tr><td class="mono">USDC</td><td class="mono">Escrow → 0x8433…12A7</td><td class="mono" style="color:#7dd3fc;font-weight:700">0.0060 USDC</td><td>Integrator partner (2.0%)</td></tr>
+<tr><td class="mono">USDC</td><td class="mono">Escrow → 0x7515…3708</td><td class="mono" style="color:#34d399;font-weight:700">0.2904 USDC</td><td>Payee (seller)</td></tr>
+</table></div>
+<div class="sub" style="margin-top:10px">Verified via eth_getTransactionReceipt on https://sepolia.base.org — same data as BaseScan tx 0x0a10f5a0…19c01f.</div>
+</body></html>

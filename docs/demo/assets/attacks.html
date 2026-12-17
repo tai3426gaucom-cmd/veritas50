@@ -1,0 +1,28 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#0A0A0D;color:#F7F7F8;font-family:'Segoe UI',system-ui,sans-serif;padding:56px 48px}
+h1{font-size:24px;margin-bottom:4px}.sub{color:#8792A2;font-size:13px;margin-bottom:26px}
+.card{background:#141419;border:1px solid #262630;border-radius:14px;padding:20px 24px;margin-bottom:16px;display:flex;gap:20px;align-items:flex-start}
+.icon{font-size:26px;flex-shrink:0}
+.ttl{font-weight:700;font-size:15px;margin-bottom:4px}
+.dsc{color:#8792A2;font-size:13px;line-height:1.6}
+.mono{font-family:Consolas,monospace;font-size:12px;color:#7dd3fc}
+.tag{display:inline-block;border-radius:6px;padding:2px 10px;font-size:11px;font-weight:700;margin-left:8px}
+.red{background:rgba(248,113,113,.15);color:#f87171}.grn{background:rgba(16,185,129,.15);color:#34d399}.amb{background:rgba(251,191,36,.15);color:#fbbf24}
+</style></head><body>
+<h1>Live attack-defense log — production API</h1>
+<div class="sub">All events recorded on https://api.veritas50.dev · D1 audit_logs · Base Sepolia</div>
+<div class="card"><div class="icon">🧠</div><div>
+<div class="ttl">Attack A — Prompt injection / instruction-hash tampering <span class="tag red">BLOCKED</span></div>
+<div class="dsc">Agent completed a job echoing a forged instruction hash.<br>
+POST /complete → <span class="mono">422 audit failed: instruction hash mismatch</span><br>
+Certificate <span class="mono">cert_e573f679622b41a3898d</span> → status <b>cancelled</b> · 0.15 USDC remains locked in VeritasEscrow (refundable after deadline). Funds never reached the payee.</div></div></div>
+<div class="card"><div class="icon">🔁</div><div>
+<div class="ttl">Attack B — Infinite-loop request flood <span class="tag red">CONTAINED</span></div>
+<div class="dsc">45 identical payment requests in 15.1s from a sacrificial agent.<br>
+Requests 1–39 → issued · request 40 → <span class="mono">429 rate limit: identical payment pattern too frequent</span><br>
+Loop Guard rolled back agent state & <b>revoked its credential</b> — post-attack signed call → <span class="mono">401 signature mismatch</span>.</div></div></div>
+<div class="card"><div class="icon">⏱️</div><div>
+<div class="ttl">Attack C — Escrow window enforcement <span class="tag amb">VERIFIED</span></div>
+<div class="dsc">cert <span class="mono">cert_6f89d0cd7b9348aba785</span> completed → Verify API: <span class="mono">escrow_state: protected</span> (0–6h, settle_after gate).<br>
+After dispute window elapsed → POST /dispute → <span class="mono">410 dispute window closed · escrow_state: final</span>. Early withdrawal impossible: settlement pipeline only picks certs with settle_after ≤ now.</div></div></div>
+</body></html>

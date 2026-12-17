@@ -220,6 +220,22 @@ export default function Dashboard() {
     refresh();
   };
 
+  const copyText = async (key: string, text: string) => {
+    try { await navigator.clipboard.writeText(text); } catch { /* clipboard unavailable */ }
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(k => (k === key ? "" : k)), 1500);
+  };
+  const CopyBtn = ({ text, k }: { text: string; k: string }) => (
+    <button
+      className={`copy-btn ${copiedKey === k ? "copied" : ""}`}
+      title={copiedKey === k ? tk(lang, "copied") : tk(lang, "copyBtn")}
+      onClick={(e) => { e.stopPropagation(); copyText(k, text); }}
+    >
+      {copiedKey === k ? <Check size={13} /> : <Copy size={13} />}
+    </button>
+  );
+  const shortId = (id: string) => (id.length > 18 ? `${id.slice(0, 12)}…${id.slice(-4)}` : id);
+
   const loadTrace = async (id: string) => {
     try { setEvReport({ id, data: await get(`/v1/parent/traces/${id}`) }); }
     catch { setMsg("trace not found"); }
@@ -825,7 +841,10 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
                 <tbody>
                   {payList.map(c => (
                     <tr key={c.id}>
-                      <td className="mono">{c.id}</td><td className="mono">{c.agent_id}</td>
+                      <td className="mono">
+                        <span className="cert-id" title={c.id}>{shortId(c.id)}</span>
+                        <CopyBtn text={c.id} k={`cert-${c.id}`} />
+                      </td><td className="mono">{c.agent_id}</td>
                       <td><b>{fmtUsdc(c.amount_micro_usdc)}</b></td>
                       <td>
                         {tk(lang, CS_KEY[c.status] ?? c.status)}{c.strict_audit ? ` · ${t("strictBadge")}` : ""}
@@ -902,42 +921,6 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
               </div>
             )}
 
-            {evReport && (() => {
-              const s = evSummary(evReport.data);
-              return (
-                <div className="card">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <b>{t("traceTitle")} — <span className="mono">{evReport.id}</span></b>
-                    <span>
-                      <button className="secondary" onClick={() => downloadJson(evReport.id)}>{t("downloadJson")}</button>
-                    </span>
-                  </div>
-                  <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
-                    <div style={{ padding: "10px 12px", borderRadius: 8, background: "rgba(16,185,129,0.08)", border: "1px solid rgba(16,185,129,0.25)" }}>
-                      <div style={{ fontSize: 11, letterSpacing: 1, color: "#6ee7b7", textTransform: "uppercase", marginBottom: 4 }}>{t("evWhat")}</div>
-                      <div style={{ fontSize: 14, lineHeight: 1.6 }}>{s.outcome}</div>
-                    </div>
-                    <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
-                      <div><span style={{ color: "#64748b" }}>{t("evAmt")}: </span><b>{s.amt} USDC</b> · {s.moved ? t("evSettled") : t("evNotMoved")}</div>
-                      <div><span style={{ color: "#64748b" }}>{t("evProtection")}: </span><b>{s.protection}</b></div>
-                      <div><span style={{ color: "#64748b" }}>{t("evEvents")}: </span><b>{s.events}</b></div>
-                      <div><span style={{ color: "#64748b" }}>trace_id: </span><span className="mono">{s.traceId}</span></div>
-                    </div>
-                    <div style={{ padding: "10px 12px", borderRadius: 8, background: s.integrityOk ? "rgba(16,185,129,0.08)" : "rgba(239,68,68,0.10)", border: `1px solid ${s.integrityOk ? "rgba(16,185,129,0.35)" : "rgba(239,68,68,0.4)"}` }}>
-                      <div style={{ fontSize: 11, letterSpacing: 1, textTransform: "uppercase", marginBottom: 4, color: s.integrityOk ? "#6ee7b7" : "#fca5a5" }}>{t("evIntegrityLabel")}</div>
-                      <div style={{ fontSize: 13 }}>{s.integrity}</div>
-                      <div style={{ fontSize: 11, color: "#64748b", marginTop: 6, wordBreak: "break-all" }}>report_hash: <span className="mono">{s.reportHash}</span></div>
-                    </div>
-                  </div>
-                  <details style={{ marginTop: 12 }}>
-                    <summary style={{ cursor: "pointer", fontSize: 13, color: "#93c5fd" }}>{t("evRawJson")}</summary>
-                    <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, marginTop: 8, maxHeight: 340, overflow: "auto" }}>
-{JSON.stringify(evReport.data, null, 2)}
-                    </div>
-                  </details>
-                </div>
-              );
-            })()}
           </>
         )}
 
@@ -1080,6 +1063,103 @@ await v50.pay({ to: 'agt_worker', amount: 1.50 });`;
       {!tour && (
         <button className="tour-btn" onClick={startTour}>▶ {t("tourBtn")}</button>
       )}
+
+      {evReport && (() => {
+        const r = evReport.data ?? {};
+        const cert = r.certificate ?? {};
+        const status = String(cert.status ?? "");
+        const row = certs.find(c => c.id === cert.id || c.id === evReport.id || c.trace_id === evReport.id);
+        const now = Math.floor(Date.now() / 1000);
+        const settleAfter = row?.settle_after ?? (cert.settle_after_utc ? Date.parse(cert.settle_after_utc) / 1000 : null);
+        const disputeUntil = row?.dispute_until ?? (cert.dispute_until_utc ? Date.parse(cert.dispute_until_utc) / 1000 : null);
+        const BLOCKED = new Set(["cancelled", "frozen", "rejected", "expired"]);
+        const sumKey = BLOCKED.has(status) ? "sumBlocked"
+          : status === "settled" || cert.settled_at_utc ? "sumCompleted"
+          : status === "completed"
+            ? (settleAfter && now < settleAfter ? "sumProtected" : disputeUntil && now < disputeUntil ? "sumClaimable" : "sumFinal")
+            : "sumProtected";
+        const KIND_LABEL: Record<string, string> = {
+          issue: "tlReq", request: "tlReq", onchain_lock: "tlLock", lock: "tlLock",
+          complete: "tlVerify", reject: "tlBlocked", audit_fail: "tlBlocked",
+          rate_limit_flag: "tlBlocked", ai_fraud_flag: "tlBlocked", blacklist: "tlBlocked",
+          dispute: "tlVerify", fund_movement: "tlSettle", settled: "tlSettle", settlement: "tlSettle",
+        };
+        const KIND_STEP: Record<string, number> = { issue: 1, request: 1, onchain_lock: 2, lock: 2, complete: 3, reject: 3, audit_fail: 3, rate_limit_flag: 3, ai_fraud_flag: 3, blacklist: 3, dispute: 3, fund_movement: 4, settled: 4, settlement: 4 };
+        const events = (r.events ?? []) as any[];
+        const txHash = cert.onchain_lock_tx ?? cert.chain_tx_hash ?? null;
+        const fmtT = (iso: string | null | undefined) => iso ? new Date(iso).toLocaleString() : "-";
+        const techRow = (label: string, value: string | null | undefined) => value ? (
+          <div className="ev-tech-row">
+            <span className="ev-tech-label">{label}</span>
+            <span className="mono ev-tech-val">{shortId(value)}</span>
+            <CopyBtn text={value} k={`tech-${label}-${value.slice(-8)}`} />
+          </div>
+        ) : null;
+        return (
+          <div className="modal-overlay" onClick={() => setEvReport(null)}>
+            <div className="modal ev-modal" onClick={e => e.stopPropagation()}>
+              <div className="modal-head">
+                <b>{t("traceTitle")} — <span className="mono">{shortId(cert.id ?? evReport.id)}</span></b>
+                <span style={{ display: "flex", gap: 8 }}>
+                  <button className="secondary" onClick={() => downloadJson(evReport.id)}>{t("downloadJson")}</button>
+                  <button className="secondary" onClick={() => setEvReport(null)}>{t("evClose")}</button>
+                </span>
+              </div>
+              <div className="modal-body" style={{ display: "grid", gap: 14 }}>
+                <div className={`ev-summary ${BLOCKED.has(status) ? "bad" : "good"}`}>
+                  <div className="ev-sec-label">{t("evSummaryTitle")}</div>
+                  <div style={{ fontSize: 14, lineHeight: 1.6 }}>{t(sumKey)}</div>
+                  <div style={{ marginTop: 8, fontSize: 13 }} className="muted">
+                    {fmtUsdc(cert.amount_micro_usdc ?? 0)} USDC · {tk(lang, CS_KEY[status] ?? status)}
+                    {cert.settled_at_utc ? ` · ${t("evSettled")}` : ""}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="ev-sec-label">{t("evTimelineTitle")}</div>
+                  <div className="tl-list">
+                    {events.length === 0 && <div className="muted" style={{ fontSize: 13 }}>-</div>}
+                    {events.map((e, i) => {
+                      const lk = KIND_LABEL[e.kind] ?? "tlGeneric";
+                      const step = KIND_STEP[e.kind] ?? 0;
+                      return (
+                        <div className="tl-item" key={e.seq ?? i}>
+                          <span className={`tl-step s${step}`}>{step || "·"}</span>
+                          <div>
+                            <div className="tl-name">{t(lk)}{step ? "" : ` — ${e.kind}`}</div>
+                            <div className="tl-time mono">{fmtT(e.at_utc)}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="ev-sec-label">{t("evTechTitle")}</div>
+                  <div className="ev-tech">
+                    {techRow(t("certIdLabel"), cert.id)}
+                    {techRow(t("shaLabel"), cert.evidence?.payload_hash)}
+                    {techRow(t("instrLabel"), cert.evidence?.instruction_hash)}
+                    {techRow(t("reportHashLabel"), r.report_hash)}
+                  </div>
+                  {txHash && (
+                    <a className="secondary ev-basescan" href={`https://sepolia.basescan.org/tx/${txHash}`} target="_blank" rel="noreferrer">
+                      {t("basescanBtn")} ↗
+                    </a>
+                  )}
+                  <details style={{ marginTop: 10 }}>
+                    <summary style={{ cursor: "pointer", fontSize: 13, color: "#93c5fd" }}>{t("evRawJson")}</summary>
+                    <div className="mono" style={{ whiteSpace: "pre-wrap", fontSize: 12, marginTop: 8, maxHeight: 300, overflow: "auto" }}>
+{JSON.stringify(r, null, 2)}
+                    </div>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {showConnect && (
         <div className="modal-overlay" onClick={() => setShowConnect(false)}>

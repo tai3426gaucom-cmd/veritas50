@@ -1,0 +1,20 @@
+{
+  "attackA": {
+    "cert": "cert_e573f679622b41a3898d",
+    "status": "cancelled",
+    "escrow_usdc": 1.55
+  },
+  "attackC1": {
+    "cert": "cert_6f89d0cd7b9348aba785",
+    "escrow_state": "protected",
+    "seconds_remaining": 21599
+  },
+  "needsD1": "cert_037eec1bf7b8423c9ef0",
+  "attackB": {
+    "agent": "agt_fcb795f2bccc413d9055",
+    "accepted": 39,
+    "rejected_429": 1,
+    "elapsed_s": 15.211,
+    "me_after": 401
+  }
+}

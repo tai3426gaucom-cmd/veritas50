@@ -1,0 +1,118 @@
+{
+  "scenarios": {
+    "s1_cert": "cert_037eec1bf7b8423c9ef0",
+    "s1_deltas": {
+      "payee": 0.2904,
+      "integrator": 0.006,
+      "operator": -0.2964000000000002
+    },
+    "s2_cert": "cert_97e36d28874a49b49879",
+    "s2": {
+      "status": "cancelled",
+      "escrow_usdc": 1.5
+    },
+    "s3": {
+      "elapsed_ms": 6905,
+      "results": [
+        {
+          "i": 0,
+          "status": 201,
+          "cert": "cert_b6e939817fb443ec84a3",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 1,
+          "status": 201,
+          "cert": "cert_c2b2f29b473945e79143",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 2,
+          "status": 201,
+          "cert": "cert_1b03c5eefd5e4a078fe8",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 3,
+          "status": 201,
+          "cert": "cert_e4cf97f3686d46a8b023",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 4,
+          "status": 201,
+          "cert": "cert_cc9fc52ddfca4b54b4b1",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 5,
+          "status": 201,
+          "cert": "cert_417491827e424a79b5a2",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 6,
+          "status": 201,
+          "cert": "cert_43bf52bc74a344b49aba",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 7,
+          "status": 201,
+          "cert": "cert_0b01c3af41514634aa60",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 8,
+          "status": 201,
+          "cert": "cert_1c2b4e1b31074fb88063",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 9,
+          "status": 201,
+          "cert": "cert_42909f6a3e33416aa0ad",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 10,
+          "status": 201,
+          "cert": "cert_8261755817b445a4b59d",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 11,
+          "status": 201,
+          "cert": "cert_82cd14ca37204ce5b7c0",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 12,
+          "status": 201,
+          "cert": "cert_eb1e0eaedac640288a1d",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 13,
+          "status": 201,
+          "cert": "cert_37ce720b220e4e0ebc8c",
+          "st": "awaiting_lock"
+        },
+        {
+          "i": 14,
+          "status": 201,
+          "cert": "cert_18326c96b81c47338a34",
+          "st": "awaiting_lock"
+        }
+      ]
+    },
+    "s4a": "FAILED — settled during protection window",
+    "s4b_cert": "cert_037eec1bf7b8423c9ef0",
+    "s4b_past_ts": 1797424417
+  },
+  "txs": {
+    "s1_lock": "0x69c2346d68d861bfc6dc6eb671e2195b2e3f5d48116b6859ffc716c6fea02938",
+    "s1_settle": "0x0a10f5a03f6e274696f7b61008cc037e9887375401a145a51f62f0500e19c01f",
+    "s2_lock": "0x22800574b445a49ac2821e18f58b6989ae551c43f50457f12f344d2edcd61fa5"
+  }
+}

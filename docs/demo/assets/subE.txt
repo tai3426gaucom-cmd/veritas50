@@ -1,0 +1,2 @@
+Non-custodial 3-way split on Base:
+payee + platform fee + integrator fee.

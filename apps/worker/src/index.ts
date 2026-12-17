@@ -2221,6 +2221,11 @@ async function traceReport(db: D1Database, cert: CertRow) {
       strict_audit: !!cert.strict_audit,
       payment_fee_micro_usdc: cert.payment_fee_micro_usdc ?? 0,
       guarantee: !!cert.guarantee,
+      onchain_lock_tx: cert.onchain_lock_tx ?? null,
+      chain_tx_hash: cert.chain_tx_hash ?? null,
+      settle_after_utc: cert.settle_after ? new Date(cert.settle_after * 1000).toISOString() : null,
+      dispute_until_utc: cert.dispute_until ? new Date(cert.dispute_until * 1000).toISOString() : null,
+      integrator_fee_bps: cert.integrator_fee_bps ?? 0,
       evidence: { payload_hash: cert.payload_hash, instruction_hash: cert.parent_instruction_hash },
     },
     events: await Promise.all(events.map(async (e: any) => {
