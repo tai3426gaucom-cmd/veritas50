@@ -163,7 +163,11 @@ const SECURITY_HEADERS: Record<string, string> = {
 app.use("*", async (c, next) => {
   await next();
   const res = new Response(c.res.body, c.res);
-  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    // Routes may tighten/replace CSP themselves (e.g. /docs loads Scalar CDN).
+    if (k === "Content-Security-Policy" && res.headers.get(k)) continue;
+    res.headers.set(k, v);
+  }
   c.res = res;
 });
 
@@ -743,7 +747,21 @@ app.get("/docs", (c) =>
 <script id="api-reference" data-url="/openapi.yaml"></script>
 <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
 </body>
-</html>`)
+</html>`, 200, {
+    // Scalar UI loads its bundle + fonts from jsdelivr.
+    "Content-Security-Policy": [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+      "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com",
+      "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com",
+      "img-src 'self' data: https:",
+      "connect-src 'self' https://cdn.jsdelivr.net",
+      "worker-src 'self' blob:",
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join("; "),
+  })
 );
 
 // ---------- public aggregate stats (no auth — status page / grant reviewers) ----------

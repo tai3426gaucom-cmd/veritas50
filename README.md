@@ -8,8 +8,11 @@ Veritas50 lets parent AIs delegate paid work to child agents **without ever lett
 
 | Component | URL |
 |---|---|
-| Parent console (9 languages) | **https://veritas50.dev** (also https://www.veritas50.dev) |
+| Parent console (9 languages, public stats w/o token) | **https://veritas50.dev** (also https://www.veritas50.dev) |
 | Core API (Cloudflare Workers + D1) | **https://api.veritas50.dev** |
+| 📖 Interactive API docs (OpenAPI / Scalar) | **https://api.veritas50.dev/docs** |
+| 📄 OpenAPI spec (YAML / JSON) | https://api.veritas50.dev/openapi.yaml ・ https://api.veritas50.dev/v1/openapi.json |
+| 🎬 Demo video (72s, EN subtitles) | [`docs/demo/veritas50-demo-final.mp4`](docs/demo/veritas50-demo-final.mp4) |
 | Console (Pages fallback) | https://veritas50-console.pages.dev |
 | API (workers.dev fallback) | https://veritas50-api.tai3426g.workers.dev |
 
