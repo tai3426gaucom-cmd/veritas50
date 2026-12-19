@@ -54,6 +54,25 @@ export interface DepositQuote {
 // (optional) for higher rate limits; LIFI_LIVE=0 disables live quotes.
 
 const LIFI_API = "https://li.quest/v1";
+
+/** LI.FI throttles shared datacenter egress IPs (Cloudflare Workers) — retry
+ *  once after a short delay when we get 429. */
+async function lifiFetch(url: URL | string, apiKey: string | undefined, timeoutMs: number): Promise<Response> {
+  const doFetch = () => fetch(url, {
+    headers: {
+      accept: "application/json",
+      "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
+      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const res = await doFetch();
+  if (res.status === 429) {
+    await new Promise((r) => setTimeout(r, 1200));
+    return doFetch();
+  }
+  return res;
+}
 const BASE_CHAIN_ID = 8453;
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const EVM_DUMMY_FROM = "0x000000000000000000000000000000000000dEaD";
@@ -93,14 +112,7 @@ export async function quoteDepositLive(
       fromAmount: String(amountMicroUsdc),
       fromAddress: cfg.svm ? SVM_DUMMY_FROM : EVM_DUMMY_FROM,
     }).toString();
-    const res = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
-        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await lifiFetch(url, apiKey, 8000);
     if (!res.ok) {
       console.log("lifi quote http", res.status);
       return null;
@@ -173,14 +185,7 @@ export async function buildDepositTx(
       fromAddress: payerAddress,
       toAddress: payerAddress, // non-custodial: lands in the payer's own wallet
     }).toString();
-    const res = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
-        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
-      },
-      signal: AbortSignal.timeout(10000),
-    });
+    const res = await lifiFetch(url, apiKey, 10000);
     if (!res.ok) return { error: `lifi quote http ${res.status}` };
     const j: any = await res.json();
     const tr = j?.transactionRequest;
@@ -214,14 +219,7 @@ export async function getLifiStatus(
   if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) return { error: "tx_hash must be 0x + 64 hex" };
   try {
     const url = `${LIFI_API}/status?txHash=${txHash}`;
-    const res = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        "user-agent": "veritas50/1.0 (+https://veritas50.dev)",
-        ...(apiKey ? { "x-lifi-api-key": apiKey } : {}),
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await lifiFetch(url, apiKey, 8000);
     if (!res.ok) return { error: `lifi status http ${res.status}` };
     return (await res.json()) as LifiStatus;
   } catch (e) {
